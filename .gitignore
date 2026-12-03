@@ -1,0 +1,11 @@
+build/
+dist/
+*.exe
+*.pdb
+*.user
+*.suo
+.vs/
+.vscode/
+*.log
+Thumbs.db
+desktop.ini

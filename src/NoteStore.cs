@@ -1,0 +1,909 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+namespace FlashNote
+{
+    public sealed class NoteStore : IDisposable
+    {
+        private const ulong IndexMagic = 0x31444945544F4E46UL; // "FNOTEID1"
+        private const int IndexVersion = 1;
+        private const byte OpUpsert = 1;
+        private const byte OpPurge = 2;
+        private const int WalCompactThreshold = 256;
+        private const int BodyCacheCapacity = 32;
+
+        private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
+
+        private readonly string _dataDir;
+        private readonly string _notesDir;
+        private readonly string _indexPath;
+        private readonly string _walPath;
+        private readonly string _settingsPath;
+
+        private readonly Dictionary<ulong, NoteMeta> _notesById = new Dictionary<ulong, NoteMeta>();
+        private readonly List<NoteMeta> _allNotes = new List<NoteMeta>();
+
+        // LRU body cache to avoid repeated disk reads when toggling between recent notes
+        private readonly Dictionary<ulong, LinkedListNode<BodyCacheEntry>> _bodyCacheMap =
+            new Dictionary<ulong, LinkedListNode<BodyCacheEntry>>();
+        private readonly LinkedList<BodyCacheEntry> _bodyCacheLru = new LinkedList<BodyCacheEntry>();
+
+        private readonly object _walLock = new object();
+        private FileStream _walStream;
+        private int _walRecordsSinceCompact;
+        private ulong _nextId = 1;
+        private bool _indexPresentOnInit;
+
+        private sealed class BodyCacheEntry
+        {
+            public ulong Id;
+            public string Text;
+        }
+
+        public string DataDir { get { return _dataDir; } }
+        public string NotesDir { get { return _notesDir; } }
+        public int TotalNoteCount { get { return _allNotes.Count; } }
+        public bool IndexPresentOnInit { get { return _indexPresentOnInit; } }
+
+        public NoteStore(string dataDir)
+        {
+            _dataDir = dataDir;
+            _notesDir = Path.Combine(_dataDir, "notes");
+            _indexPath = Path.Combine(_dataDir, "index.bin");
+            _walPath = Path.Combine(_dataDir, "index.wal");
+            _settingsPath = Path.Combine(_dataDir, "settings.ini");
+
+            Directory.CreateDirectory(_dataDir);
+            Directory.CreateDirectory(_notesDir);
+        }
+
+        public static string ResolveDefaultDataDir()
+        {
+            string exeDir = AppDomain.CurrentDomain.BaseDirectory;
+            string portableFlag = Path.Combine(exeDir, "portable.flag");
+            string portableData = Path.Combine(exeDir, "data");
+            if (File.Exists(portableFlag) || Directory.Exists(portableData))
+            {
+                return portableData;
+            }
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            return Path.Combine(localAppData, "FlashNote");
+        }
+
+        public void Initialize()
+        {
+            _notesById.Clear();
+            _allNotes.Clear();
+            _nextId = 1;
+            _walRecordsSinceCompact = 0;
+
+            bool hadIndex = File.Exists(_indexPath);
+            _indexPresentOnInit = hadIndex;
+            if (hadIndex)
+            {
+                LoadIndexFile();
+            }
+
+            if (File.Exists(_walPath))
+            {
+                ReplayWalFile();
+            }
+
+            // First launch with existing .md files but no index yet
+            if (!hadIndex && !File.Exists(_walPath))
+            {
+                ReconcileDiskFiles();
+            }
+        }
+
+        public AppSettings LoadSettings()
+        {
+            var s = new AppSettings();
+            if (!File.Exists(_settingsPath)) return s;
+
+            try
+            {
+                string[] lines = File.ReadAllLines(_settingsPath, Utf8NoBom);
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    string line = lines[i];
+                    int eq = line.IndexOf('=');
+                    if (eq <= 0) continue;
+                    string k = line.Substring(0, eq).Trim();
+                    string v = line.Substring(eq + 1).Trim();
+
+                    int iv;
+                    ulong uv;
+                    switch (k)
+                    {
+                        case "darkMode": s.DarkMode = v == "1"; break;
+                        case "sidebarWidth":
+                            if (int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out iv))
+                                s.SidebarWidth = Clamp(iv, 170, 520);
+                            break;
+                        case "zenMode": s.ZenMode = v == "1"; break;
+                        case "trayMode": s.TrayMode = v == "1"; break;
+                        case "monoFont": s.MonoFont = v == "1"; break;
+                        case "fontSize":
+                            if (int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out iv))
+                                s.FontSizePt = Clamp(iv, 8, 28);
+                            break;
+                        case "lastNoteId":
+                            if (ulong.TryParse(v, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uv))
+                                s.LastNoteId = uv;
+                            break;
+                        case "sort":
+                            s.Sort = v == "1" ? SortOrder.TitleAsc : SortOrder.UpdatedDesc;
+                            break;
+                        case "winX":
+                            if (int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out iv)) s.WinX = iv;
+                            break;
+                        case "winY":
+                            if (int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out iv)) s.WinY = iv;
+                            break;
+                        case "winW":
+                            if (int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out iv)) s.WinW = Math.Max(480, iv);
+                            break;
+                        case "winH":
+                            if (int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out iv)) s.WinH = Math.Max(340, iv);
+                            break;
+                        case "maximized": s.Maximized = v == "1"; break;
+                    }
+                }
+            }
+            catch
+            {
+                // Keep defaults on malformed settings file
+            }
+            return s;
+        }
+
+        public void SaveSettings(AppSettings s)
+        {
+            try
+            {
+                var sb = new StringBuilder(256);
+                sb.Append("darkMode=").Append(s.DarkMode ? "1" : "0").Append('\n');
+                sb.Append("sidebarWidth=").Append(s.SidebarWidth.ToString(CultureInfo.InvariantCulture)).Append('\n');
+                sb.Append("zenMode=").Append(s.ZenMode ? "1" : "0").Append('\n');
+                sb.Append("trayMode=").Append(s.TrayMode ? "1" : "0").Append('\n');
+                sb.Append("monoFont=").Append(s.MonoFont ? "1" : "0").Append('\n');
+                sb.Append("fontSize=").Append(s.FontSizePt.ToString(CultureInfo.InvariantCulture)).Append('\n');
+                sb.Append("lastNoteId=").Append(s.LastNoteId.ToString("x16", CultureInfo.InvariantCulture)).Append('\n');
+                sb.Append("sort=").Append(s.Sort == SortOrder.TitleAsc ? "1" : "0").Append('\n');
+                sb.Append("winX=").Append(s.WinX.ToString(CultureInfo.InvariantCulture)).Append('\n');
+                sb.Append("winY=").Append(s.WinY.ToString(CultureInfo.InvariantCulture)).Append('\n');
+                sb.Append("winW=").Append(s.WinW.ToString(CultureInfo.InvariantCulture)).Append('\n');
+                sb.Append("winH=").Append(s.WinH.ToString(CultureInfo.InvariantCulture)).Append('\n');
+                sb.Append("maximized=").Append(s.Maximized ? "1" : "0").Append('\n');
+
+                string tmp = _settingsPath + ".tmp";
+                File.WriteAllText(tmp, sb.ToString(), Utf8NoBom);
+                ReplaceFile(tmp, _settingsPath);
+            }
+            catch
+            {
+                // Non-fatal
+            }
+        }
+
+        public string GetNoteFilePath(ulong id)
+        {
+            return Path.Combine(_notesDir, id.ToString("x16", CultureInfo.InvariantCulture) + ".md");
+        }
+
+        public NoteMeta GetMeta(ulong id)
+        {
+            NoteMeta m;
+            return _notesById.TryGetValue(id, out m) ? m : null;
+        }
+
+        public string LoadBody(ulong id)
+        {
+            LinkedListNode<BodyCacheEntry> cached;
+            if (_bodyCacheMap.TryGetValue(id, out cached))
+            {
+                _bodyCacheLru.Remove(cached);
+                _bodyCacheLru.AddFirst(cached);
+                return cached.Value.Text;
+            }
+
+            string path = GetNoteFilePath(id);
+            string text = File.Exists(path) ? File.ReadAllText(path, Utf8NoBom) : string.Empty;
+            PutBodyCache(id, text);
+            return text;
+        }
+
+        public NoteMeta CreateNote(string content, bool pinned = false)
+        {
+            ulong id = AllocateNextId();
+            long now = DateTime.UtcNow.Ticks;
+            string title, preview;
+            ExtractMeta(content, out title, out preview);
+
+            byte[] bytes = Utf8NoBom.GetBytes(content ?? string.Empty);
+            File.WriteAllBytes(GetNoteFilePath(id), bytes);
+
+            var meta = new NoteMeta
+            {
+                Id = id,
+                CreatedUtcTicks = now,
+                UpdatedUtcTicks = now,
+                Flags = pinned ? NoteFlags.Pinned : NoteFlags.None,
+                ByteSize = bytes.Length,
+                Title = title,
+                Preview = preview
+            };
+
+            lock (_walLock)
+            {
+                _notesById[id] = meta;
+                _allNotes.Add(meta);
+            }
+            PutBodyCache(id, content ?? string.Empty);
+            AppendWalUpsert(meta);
+            MaybeCompactWal();
+            return meta;
+        }
+
+        public NoteMeta UpdateNoteContent(ulong id, string content)
+        {
+            NoteMeta meta;
+            if (!_notesById.TryGetValue(id, out meta))
+            {
+                return CreateNote(content);
+            }
+
+            string safeContent = content ?? string.Empty;
+            string title, preview;
+            ExtractMeta(safeContent, out title, out preview);
+
+            byte[] bytes = Utf8NoBom.GetBytes(safeContent);
+            string path = GetNoteFilePath(id);
+            string tmp = path + ".tmp";
+            File.WriteAllBytes(tmp, bytes);
+            ReplaceFile(tmp, path);
+
+            meta.UpdatedUtcTicks = DateTime.UtcNow.Ticks;
+            meta.ByteSize = bytes.Length;
+            meta.Title = title;
+            meta.Preview = preview;
+
+            PutBodyCache(id, safeContent);
+            AppendWalUpsert(meta);
+            MaybeCompactWal();
+            return meta;
+        }
+
+        public void SetPinned(ulong id, bool pinned)
+        {
+            NoteMeta meta;
+            if (!_notesById.TryGetValue(id, out meta)) return;
+            if (meta.IsPinned == pinned) return;
+            meta.IsPinned = pinned;
+            AppendWalUpsert(meta);
+            MaybeCompactWal();
+        }
+
+        public void SetTrashed(ulong id, bool trashed)
+        {
+            NoteMeta meta;
+            if (!_notesById.TryGetValue(id, out meta)) return;
+            if (meta.IsTrashed == trashed) return;
+            meta.IsTrashed = trashed;
+            if (trashed) meta.IsPinned = false;
+            meta.UpdatedUtcTicks = DateTime.UtcNow.Ticks;
+            AppendWalUpsert(meta);
+            MaybeCompactWal();
+        }
+
+        public void PurgeNote(ulong id)
+        {
+            lock (_walLock)
+            {
+                NoteMeta meta;
+                if (_notesById.TryGetValue(id, out meta))
+                {
+                    _notesById.Remove(id);
+                    _allNotes.Remove(meta);
+                }
+            }
+
+            LinkedListNode<BodyCacheEntry> cached;
+            if (_bodyCacheMap.TryGetValue(id, out cached))
+            {
+                _bodyCacheLru.Remove(cached);
+                _bodyCacheMap.Remove(id);
+            }
+
+            string path = GetNoteFilePath(id);
+            if (File.Exists(path))
+            {
+                try { File.Delete(path); } catch { }
+            }
+
+            AppendWalPurge(id);
+            MaybeCompactWal();
+        }
+
+        public void EmptyTrash()
+        {
+            var toPurge = new List<ulong>();
+            for (int i = 0; i < _allNotes.Count; i++)
+            {
+                if (_allNotes[i].IsTrashed)
+                    toPurge.Add(_allNotes[i].Id);
+            }
+            for (int i = 0; i < toPurge.Count; i++)
+            {
+                PurgeNote(toPurge[i]);
+            }
+            CompactIndex();
+        }
+
+        public List<NoteMeta> Query(ViewFilter filter, SortOrder sort, string searchQuery)
+        {
+            bool hasQuery = !string.IsNullOrEmpty(searchQuery);
+            string q = hasQuery ? searchQuery.Trim() : string.Empty;
+            hasQuery = q.Length > 0;
+
+            var results = new List<NoteMeta>(_allNotes.Count > 64 ? 64 : _allNotes.Count);
+            for (int i = 0; i < _allNotes.Count; i++)
+            {
+                NoteMeta m = _allNotes[i];
+                if (filter == ViewFilter.Trash)
+                {
+                    if (!m.IsTrashed) continue;
+                }
+                else
+                {
+                    if (m.IsTrashed) continue;
+                    if (filter == ViewFilter.Pinned && !m.IsPinned) continue;
+                }
+
+                if (hasQuery)
+                {
+                    bool match =
+                        (m.Title != null && m.Title.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                        (m.Preview != null && m.Preview.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0);
+                    if (!match) continue;
+                }
+
+                results.Add(m);
+            }
+
+            SortList(results, sort, filter == ViewFilter.Trash);
+            return results;
+        }
+
+        public List<NoteMeta> SearchFullBodies(
+            ViewFilter filter,
+            string query,
+            HashSet<ulong> alreadyMatchedIds,
+            CancellationToken token)
+        {
+            var extraMatches = new List<NoteMeta>();
+            if (string.IsNullOrWhiteSpace(query) || query.Trim().Length < 2)
+                return extraMatches;
+
+            string q = query.Trim();
+
+            // Snapshot list safely to avoid lock contention with UI edits
+            List<NoteMeta> snapshot;
+            lock (_walLock)
+            {
+                snapshot = new List<NoteMeta>(_allNotes);
+            }
+
+            for (int i = 0; i < snapshot.Count; i++)
+            {
+                if (token.IsCancellationRequested) break;
+                NoteMeta m = snapshot[i];
+
+                if (filter == ViewFilter.Trash)
+                {
+                    if (!m.IsTrashed) continue;
+                }
+                else
+                {
+                    if (m.IsTrashed) continue;
+                    if (filter == ViewFilter.Pinned && !m.IsPinned) continue;
+                }
+
+                if (alreadyMatchedIds != null && alreadyMatchedIds.Contains(m.Id))
+                    continue;
+
+                string path = GetNoteFilePath(m.Id);
+                if (!File.Exists(path)) continue;
+
+                try
+                {
+                    if (FileContainsIgnoreCase(path, q, token))
+                    {
+                        extraMatches.Add(m);
+                    }
+                }
+                catch
+                {
+                    // Skip transient IO race
+                }
+            }
+
+            return extraMatches;
+        }
+
+        public static void SortList(List<NoteMeta> list, SortOrder sort, bool isTrash)
+        {
+            list.Sort((a, b) =>
+            {
+                if (!isTrash)
+                {
+                    if (a.IsPinned != b.IsPinned)
+                        return a.IsPinned ? -1 : 1;
+                }
+                if (sort == SortOrder.TitleAsc)
+                {
+                    int cmp = string.Compare(a.Title, b.Title, StringComparison.OrdinalIgnoreCase);
+                    if (cmp != 0) return cmp;
+                }
+                return b.UpdatedUtcTicks.CompareTo(a.UpdatedUtcTicks);
+            });
+        }
+
+        public int ReconcileDiskFiles()
+        {
+            int changes = 0;
+            if (!Directory.Exists(_notesDir)) return 0;
+
+            string[] files = Directory.GetFiles(_notesDir, "*.md");
+            var seenOnDisk = new HashSet<ulong>();
+
+            for (int i = 0; i < files.Length; i++)
+            {
+                string file = files[i];
+                string stem = Path.GetFileNameWithoutExtension(file);
+                ulong id;
+                if (stem.Length == 16 && ulong.TryParse(stem, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out id) && id > 0)
+                {
+                    seenOnDisk.Add(id);
+                    if (id >= _nextId) _nextId = id + 1;
+
+                    if (!_notesById.ContainsKey(id))
+                    {
+                        var fi = new FileInfo(file);
+                        string text = ReadHeadForMeta(file);
+                        string title, preview;
+                        ExtractMeta(text, out title, out preview);
+                        var meta = new NoteMeta
+                        {
+                            Id = id,
+                            CreatedUtcTicks = fi.CreationTimeUtc.Ticks,
+                            UpdatedUtcTicks = fi.LastWriteTimeUtc.Ticks,
+                            Flags = NoteFlags.None,
+                            ByteSize = (int)Math.Min(int.MaxValue, fi.Length),
+                            Title = title,
+                            Preview = preview
+                        };
+                        _notesById[id] = meta;
+                        _allNotes.Add(meta);
+                        changes++;
+                    }
+                }
+                else
+                {
+                    // Adopt externally dropped .md file by importing into canonical hex ID
+                    try
+                    {
+                        string text = File.ReadAllText(file, Utf8NoBom);
+                        NoteMeta imported = CreateNote(text);
+                        seenOnDisk.Add(imported.Id);
+                        File.Delete(file);
+                        changes++;
+                    }
+                    catch { }
+                }
+            }
+
+            // Remove index entries whose underlying file vanished externally
+            for (int i = _allNotes.Count - 1; i >= 0; i--)
+            {
+                if (!seenOnDisk.Contains(_allNotes[i].Id))
+                {
+                    _notesById.Remove(_allNotes[i].Id);
+                    _allNotes.RemoveAt(i);
+                    changes++;
+                }
+            }
+
+            if (changes > 0 || !File.Exists(_indexPath))
+            {
+                CompactIndex();
+            }
+            return changes;
+        }
+
+        public void CompactIndex()
+        {
+            lock (_walLock)
+            {
+                string tmp = _indexPath + ".tmp";
+                using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
+                using (var bw = new BinaryWriter(fs, Utf8NoBom))
+                {
+                    bw.Write(IndexMagic);
+                    bw.Write(IndexVersion);
+                    bw.Write(_allNotes.Count);
+
+                    for (int i = 0; i < _allNotes.Count; i++)
+                    {
+                        WriteMetaRecord(bw, _allNotes[i]);
+                    }
+                    bw.Flush();
+                }
+
+                CloseWalStream();
+                ReplaceFile(tmp, _indexPath);
+
+                if (File.Exists(_walPath))
+                {
+                    using (var fs = new FileStream(_walPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                    {
+                        fs.SetLength(0);
+                    }
+                }
+                _walRecordsSinceCompact = 0;
+            }
+        }
+
+        public static void ExtractMeta(string content, out string title, out string preview)
+        {
+            if (string.IsNullOrEmpty(content))
+            {
+                title = "Untitled Note";
+                preview = string.Empty;
+                return;
+            }
+
+            int len = Math.Min(content.Length, 1024);
+            int pos = 0;
+            string firstLine = null;
+            var previewSb = new StringBuilder(140);
+
+            while (pos < len)
+            {
+                int lineEnd = pos;
+                while (lineEnd < len && content[lineEnd] != '\n' && content[lineEnd] != '\r')
+                    lineEnd++;
+
+                string rawLine = content.Substring(pos, lineEnd - pos).Trim();
+                if (rawLine.Length > 0)
+                {
+                    if (firstLine == null)
+                    {
+                        // Strip leading markdown '#' heading markers for crisp title display
+                        int h = 0;
+                        while (h < rawLine.Length && rawLine[h] == '#') h++;
+                        if (h > 0 && h < rawLine.Length && rawLine[h] == ' ')
+                            rawLine = rawLine.Substring(h + 1).Trim();
+                        firstLine = rawLine.Length > 80 ? rawLine.Substring(0, 80) : rawLine;
+                    }
+                    else if (previewSb.Length < 120)
+                    {
+                        if (previewSb.Length > 0) previewSb.Append(' ');
+                        int take = Math.Min(rawLine.Length, 120 - previewSb.Length);
+                        previewSb.Append(rawLine, 0, take);
+                        if (previewSb.Length >= 120) break;
+                    }
+                }
+
+                pos = lineEnd;
+                while (pos < len && (content[pos] == '\r' || content[pos] == '\n'))
+                    pos++;
+            }
+
+            title = string.IsNullOrEmpty(firstLine) ? "Untitled Note" : firstLine;
+            preview = previewSb.ToString();
+        }
+
+        public void Dispose()
+        {
+            lock (_walLock)
+            {
+                CloseWalStream();
+            }
+        }
+
+        private ulong AllocateNextId()
+        {
+            while (_notesById.ContainsKey(_nextId) || _nextId == 0)
+                _nextId++;
+            return _nextId++;
+        }
+
+        private void PutBodyCache(ulong id, string text)
+        {
+            LinkedListNode<BodyCacheEntry> existing;
+            if (_bodyCacheMap.TryGetValue(id, out existing))
+            {
+                existing.Value.Text = text;
+                _bodyCacheLru.Remove(existing);
+                _bodyCacheLru.AddFirst(existing);
+                return;
+            }
+
+            if (_bodyCacheMap.Count >= BodyCacheCapacity && _bodyCacheLru.Last != null)
+            {
+                LinkedListNode<BodyCacheEntry> last = _bodyCacheLru.Last;
+                _bodyCacheLru.RemoveLast();
+                _bodyCacheMap.Remove(last.Value.Id);
+            }
+
+            var node = new LinkedListNode<BodyCacheEntry>(new BodyCacheEntry { Id = id, Text = text });
+            _bodyCacheLru.AddFirst(node);
+            _bodyCacheMap[id] = node;
+        }
+
+        private void LoadIndexFile()
+        {
+            byte[] data = File.ReadAllBytes(_indexPath);
+            if (data.Length < 16) return;
+
+            using (var ms = new MemoryStream(data, false))
+            using (var br = new BinaryReader(ms, Utf8NoBom))
+            {
+                ulong magic = br.ReadUInt64();
+                int version = br.ReadInt32();
+                int count = br.ReadInt32();
+                if (magic != IndexMagic || version != IndexVersion || count < 0)
+                    return;
+
+                _allNotes.Capacity = Math.Max(_allNotes.Capacity, count);
+                for (int i = 0; i < count; i++)
+                {
+                    if (ms.Position >= ms.Length) break;
+                    NoteMeta meta = ReadMetaRecord(br);
+                    _notesById[meta.Id] = meta;
+                    _allNotes.Add(meta);
+                    if (meta.Id >= _nextId) _nextId = meta.Id + 1;
+                }
+            }
+        }
+
+        private void ReplayWalFile()
+        {
+            byte[] data = File.ReadAllBytes(_walPath);
+            if (data.Length == 0) return;
+
+            int offset = 0;
+            while (offset + 8 <= data.Length)
+            {
+                int payloadLen = BitConverter.ToInt32(data, offset);
+                offset += 4;
+                if (payloadLen <= 0 || offset + payloadLen + 4 > data.Length)
+                    break;
+
+                uint expectedCrc = BitConverter.ToUInt32(data, offset + payloadLen);
+                uint actualCrc = ComputeFnv1a(data, offset, payloadLen);
+                if (expectedCrc != actualCrc)
+                    break;
+
+                using (var ms = new MemoryStream(data, offset, payloadLen, false))
+                using (var br = new BinaryReader(ms, Utf8NoBom))
+                {
+                    byte op = br.ReadByte();
+                    if (op == OpUpsert)
+                    {
+                        NoteMeta meta = ReadMetaRecord(br);
+                        NoteMeta existing;
+                        if (_notesById.TryGetValue(meta.Id, out existing))
+                        {
+                            existing.CreatedUtcTicks = meta.CreatedUtcTicks;
+                            existing.UpdatedUtcTicks = meta.UpdatedUtcTicks;
+                            existing.Flags = meta.Flags;
+                            existing.ByteSize = meta.ByteSize;
+                            existing.Title = meta.Title;
+                            existing.Preview = meta.Preview;
+                        }
+                        else
+                        {
+                            _notesById[meta.Id] = meta;
+                            _allNotes.Add(meta);
+                        }
+                        if (meta.Id >= _nextId) _nextId = meta.Id + 1;
+                    }
+                    else if (op == OpPurge)
+                    {
+                        ulong id = br.ReadUInt64();
+                        NoteMeta existing;
+                        if (_notesById.TryGetValue(id, out existing))
+                        {
+                            _notesById.Remove(id);
+                            _allNotes.Remove(existing);
+                        }
+                    }
+                }
+
+                offset += payloadLen + 4;
+                _walRecordsSinceCompact++;
+            }
+        }
+
+        private void AppendWalUpsert(NoteMeta meta)
+        {
+            lock (_walLock)
+            {
+                EnsureWalStream();
+                using (var ms = new MemoryStream(192))
+                using (var bw = new BinaryWriter(ms, Utf8NoBom))
+                {
+                    bw.Write(OpUpsert);
+                    WriteMetaRecord(bw, meta);
+                    bw.Flush();
+                    WriteWalFrame(ms.GetBuffer(), (int)ms.Length);
+                }
+            }
+        }
+
+        private void AppendWalPurge(ulong id)
+        {
+            lock (_walLock)
+            {
+                EnsureWalStream();
+                using (var ms = new MemoryStream(16))
+                using (var bw = new BinaryWriter(ms, Utf8NoBom))
+                {
+                    bw.Write(OpPurge);
+                    bw.Write(id);
+                    bw.Flush();
+                    WriteWalFrame(ms.GetBuffer(), (int)ms.Length);
+                }
+            }
+        }
+
+        private void WriteWalFrame(byte[] payload, int len)
+        {
+            uint crc = ComputeFnv1a(payload, 0, len);
+            byte[] lenBytes = BitConverter.GetBytes(len);
+            byte[] crcBytes = BitConverter.GetBytes(crc);
+            _walStream.Write(lenBytes, 0, 4);
+            _walStream.Write(payload, 0, len);
+            _walStream.Write(crcBytes, 0, 4);
+            _walStream.Flush();
+            _walRecordsSinceCompact++;
+        }
+
+        private void MaybeCompactWal()
+        {
+            if (_walRecordsSinceCompact >= WalCompactThreshold)
+            {
+                CompactIndex();
+            }
+        }
+
+        private void EnsureWalStream()
+        {
+            if (_walStream == null)
+            {
+                _walStream = new FileStream(_walPath, FileMode.Append, FileAccess.Write, FileShare.Read, 4096);
+            }
+        }
+
+        private void CloseWalStream()
+        {
+            if (_walStream != null)
+            {
+                _walStream.Dispose();
+                _walStream = null;
+            }
+        }
+
+        private static void WriteMetaRecord(BinaryWriter bw, NoteMeta m)
+        {
+            byte[] titleBytes = Utf8NoBom.GetBytes(m.Title ?? string.Empty);
+            byte[] prevBytes = Utf8NoBom.GetBytes(m.Preview ?? string.Empty);
+            ushort tLen = (ushort)Math.Min(ushort.MaxValue, titleBytes.Length);
+            ushort pLen = (ushort)Math.Min(ushort.MaxValue, prevBytes.Length);
+
+            bw.Write(m.Id);
+            bw.Write(m.CreatedUtcTicks);
+            bw.Write(m.UpdatedUtcTicks);
+            bw.Write((uint)m.Flags);
+            bw.Write(m.ByteSize);
+            bw.Write(tLen);
+            if (tLen > 0) bw.Write(titleBytes, 0, tLen);
+            bw.Write(pLen);
+            if (pLen > 0) bw.Write(prevBytes, 0, pLen);
+        }
+
+        private static NoteMeta ReadMetaRecord(BinaryReader br)
+        {
+            var m = new NoteMeta();
+            m.Id = br.ReadUInt64();
+            m.CreatedUtcTicks = br.ReadInt64();
+            m.UpdatedUtcTicks = br.ReadInt64();
+            m.Flags = (NoteFlags)br.ReadUInt32();
+            m.ByteSize = br.ReadInt32();
+            ushort tLen = br.ReadUInt16();
+            m.Title = tLen > 0 ? Utf8NoBom.GetString(br.ReadBytes(tLen)) : "Untitled Note";
+            ushort pLen = br.ReadUInt16();
+            m.Preview = pLen > 0 ? Utf8NoBom.GetString(br.ReadBytes(pLen)) : string.Empty;
+            return m;
+        }
+
+        private static uint ComputeFnv1a(byte[] data, int offset, int count)
+        {
+            const uint offsetBasis = 2166136261u;
+            const uint prime = 16777619u;
+            uint hash = offsetBasis;
+            int end = offset + count;
+            for (int i = offset; i < end; i++)
+            {
+                hash ^= data[i];
+                hash *= prime;
+            }
+            return hash;
+        }
+
+        private static string ReadHeadForMeta(string path)
+        {
+            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            using (var sr = new StreamReader(fs, Utf8NoBom, true, 1024))
+            {
+                char[] buf = new char[1024];
+                int read = sr.Read(buf, 0, buf.Length);
+                return read > 0 ? new string(buf, 0, read) : string.Empty;
+            }
+        }
+
+        private static bool FileContainsIgnoreCase(string path, string query, CancellationToken token)
+        {
+            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 16384))
+            using (var sr = new StreamReader(fs, Utf8NoBom, true, 16384))
+            {
+                string carry = string.Empty;
+                char[] buf = new char[8192];
+                int qLen = query.Length;
+                int read;
+                while ((read = sr.Read(buf, 0, buf.Length)) > 0)
+                {
+                    if (token.IsCancellationRequested) return false;
+                    string chunk = carry.Length > 0 ? carry + new string(buf, 0, read) : new string(buf, 0, read);
+                    if (chunk.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0)
+                        return true;
+
+                    int keep = Math.Min(chunk.Length, qLen - 1);
+                    carry = keep > 0 ? chunk.Substring(chunk.Length - keep) : string.Empty;
+                }
+            }
+            return false;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool MoveFileExW(string lpExistingFileName, string lpNewFileName, uint dwFlags);
+
+        private static void ReplaceFile(string srcTmp, string dst)
+        {
+            if (MoveFileExW(srcTmp, dst, 0x1)) // MOVEFILE_REPLACE_EXISTING
+                return;
+
+            if (File.Exists(dst))
+            {
+                File.Delete(dst);
+            }
+            File.Move(srcTmp, dst);
+        }
+
+        private static int Clamp(int val, int min, int max)
+        {
+            if (val < min) return min;
+            if (val > max) return max;
+            return val;
+        }
+    }
+}
