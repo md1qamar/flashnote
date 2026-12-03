@@ -21,6 +21,11 @@ namespace FlashNote
         public uint TextSecondary;
         public uint TextMuted;
         public uint PinColor;
+        public uint SyntaxHeading;
+        public uint SyntaxCode;
+        public uint SyntaxQuote;
+        public uint SyntaxTag;
+        public uint SyntaxDone;
 
         public IntPtr BrushWindowBg;
         public IntPtr BrushHeaderBg;
@@ -68,6 +73,11 @@ namespace FlashNote
                 TextSecondary = Win32.RGB(154, 163, 180);
                 TextMuted = Win32.RGB(108, 117, 137);
                 PinColor = Win32.RGB(245, 190, 79);
+                SyntaxHeading = Win32.RGB(106, 176, 255);
+                SyntaxCode = Win32.RGB(229, 192, 123);
+                SyntaxQuote = Win32.RGB(142, 160, 184);
+                SyntaxTag = Win32.RGB(86, 212, 160);
+                SyntaxDone = Win32.RGB(108, 117, 137);
             }
             else
             {
@@ -85,6 +95,11 @@ namespace FlashNote
                 TextSecondary = Win32.RGB(87, 96, 111);
                 TextMuted = Win32.RGB(134, 143, 158);
                 PinColor = Win32.RGB(214, 137, 16);
+                SyntaxHeading = Win32.RGB(21, 88, 176);
+                SyntaxCode = Win32.RGB(166, 92, 0);
+                SyntaxQuote = Win32.RGB(92, 103, 115);
+                SyntaxTag = Win32.RGB(14, 122, 85);
+                SyntaxDone = Win32.RGB(154, 163, 180);
             }
 
             BrushWindowBg = Win32.CreateSolidBrush(WindowBg);

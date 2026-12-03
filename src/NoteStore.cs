@@ -12,7 +12,7 @@ namespace FlashNote
     public sealed class NoteStore : IDisposable
     {
         private const ulong IndexMagic = 0x31444945544F4E46UL; // "FNOTEID1"
-        private const int IndexVersion = 1;
+        private const int IndexVersion = 2;
         private const byte OpUpsert = 1;
         private const byte OpPurge = 2;
         private const int WalCompactThreshold = 256;
@@ -129,6 +129,7 @@ namespace FlashNote
                             break;
                         case "zenMode": s.ZenMode = v == "1"; break;
                         case "trayMode": s.TrayMode = v == "1"; break;
+                        case "alwaysOnTop": s.AlwaysOnTop = v == "1"; break;
                         case "monoFont": s.MonoFont = v == "1"; break;
                         case "fontSize":
                             if (int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out iv))
@@ -173,6 +174,7 @@ namespace FlashNote
                 sb.Append("sidebarWidth=").Append(s.SidebarWidth.ToString(CultureInfo.InvariantCulture)).Append('\n');
                 sb.Append("zenMode=").Append(s.ZenMode ? "1" : "0").Append('\n');
                 sb.Append("trayMode=").Append(s.TrayMode ? "1" : "0").Append('\n');
+                sb.Append("alwaysOnTop=").Append(s.AlwaysOnTop ? "1" : "0").Append('\n');
                 sb.Append("monoFont=").Append(s.MonoFont ? "1" : "0").Append('\n');
                 sb.Append("fontSize=").Append(s.FontSizePt.ToString(CultureInfo.InvariantCulture)).Append('\n');
                 sb.Append("lastNoteId=").Append(s.LastNoteId.ToString("x16", CultureInfo.InvariantCulture)).Append('\n');
@@ -224,8 +226,8 @@ namespace FlashNote
         {
             ulong id = AllocateNextId();
             long now = DateTime.UtcNow.Ticks;
-            string title, preview;
-            ExtractMeta(content, out title, out preview);
+            string title, preview, tags;
+            ExtractMeta(content, out title, out preview, out tags);
 
             byte[] bytes = Utf8NoBom.GetBytes(content ?? string.Empty);
             File.WriteAllBytes(GetNoteFilePath(id), bytes);
@@ -238,7 +240,8 @@ namespace FlashNote
                 Flags = pinned ? NoteFlags.Pinned : NoteFlags.None,
                 ByteSize = bytes.Length,
                 Title = title,
-                Preview = preview
+                Preview = preview,
+                TagsCsv = tags
             };
 
             lock (_walLock)
@@ -261,8 +264,8 @@ namespace FlashNote
             }
 
             string safeContent = content ?? string.Empty;
-            string title, preview;
-            ExtractMeta(safeContent, out title, out preview);
+            string title, preview, tags;
+            ExtractMeta(safeContent, out title, out preview, out tags);
 
             byte[] bytes = Utf8NoBom.GetBytes(safeContent);
             string path = GetNoteFilePath(id);
@@ -274,6 +277,7 @@ namespace FlashNote
             meta.ByteSize = bytes.Length;
             meta.Title = title;
             meta.Preview = preview;
+            meta.TagsCsv = tags;
 
             PutBodyCache(id, safeContent);
             AppendWalUpsert(meta);
@@ -347,11 +351,68 @@ namespace FlashNote
             CompactIndex();
         }
 
-        public List<NoteMeta> Query(ViewFilter filter, SortOrder sort, string searchQuery)
+        public NoteMeta OpenOrCreateDailyNote(DateTime localNow, out bool created)
+        {
+            string dateTitle = localNow.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            for (int i = 0; i < _allNotes.Count; i++)
+            {
+                NoteMeta m = _allNotes[i];
+                if (!m.IsTrashed && string.Equals(m.Title, dateTitle, StringComparison.OrdinalIgnoreCase))
+                {
+                    created = false;
+                    return m;
+                }
+            }
+            created = true;
+            return CreateNote("# " + dateTitle + "\n\n", false);
+        }
+
+        public Dictionary<string, int> GetTagCounts()
+        {
+            var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < _allNotes.Count; i++)
+            {
+                NoteMeta m = _allNotes[i];
+                if (m.IsTrashed || string.IsNullOrEmpty(m.TagsCsv)) continue;
+                string[] parts = m.TagsCsv.Split(',');
+                for (int j = 0; j < parts.Length; j++)
+                {
+                    string t = parts[j];
+                    if (t.Length == 0) continue;
+                    int cur;
+                    counts[t] = counts.TryGetValue(t, out cur) ? cur + 1 : 1;
+                }
+            }
+            return counts;
+        }
+
+        public static bool NoteHasTag(NoteMeta m, string tag)
+        {
+            if (m == null || string.IsNullOrEmpty(m.TagsCsv) || string.IsNullOrEmpty(tag))
+                return false;
+            string t = tag.TrimStart('#');
+            if (t.Length == 0) return false;
+            int idx = 0;
+            string csv = m.TagsCsv;
+            while (idx <= csv.Length)
+            {
+                int comma = csv.IndexOf(',', idx);
+                int end = comma >= 0 ? comma : csv.Length;
+                if (end - idx == t.Length && string.Compare(csv, idx, t, 0, t.Length, StringComparison.OrdinalIgnoreCase) == 0)
+                    return true;
+                if (comma < 0) break;
+                idx = comma + 1;
+            }
+            return false;
+        }
+
+        public List<NoteMeta> Query(ViewFilter filter, SortOrder sort, string searchQuery, string tagFilter = null)
         {
             bool hasQuery = !string.IsNullOrEmpty(searchQuery);
             string q = hasQuery ? searchQuery.Trim() : string.Empty;
             hasQuery = q.Length > 0;
+            bool hasTagFilter = !string.IsNullOrEmpty(tagFilter);
+            string inlineTag = (hasQuery && q.Length >= 2 && q[0] == '#' && q.IndexOf(' ') < 0) ? q.Substring(1) : null;
 
             var results = new List<NoteMeta>(_allNotes.Count > 64 ? 64 : _allNotes.Count);
             for (int i = 0; i < _allNotes.Count; i++)
@@ -367,11 +428,15 @@ namespace FlashNote
                     if (filter == ViewFilter.Pinned && !m.IsPinned) continue;
                 }
 
+                if (hasTagFilter && !NoteHasTag(m, tagFilter))
+                    continue;
+
                 if (hasQuery)
                 {
                     bool match =
                         (m.Title != null && m.Title.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0) ||
-                        (m.Preview != null && m.Preview.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0);
+                        (m.Preview != null && m.Preview.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                        (inlineTag != null && NoteHasTag(m, inlineTag));
                     if (!match) continue;
                 }
 
@@ -386,13 +451,15 @@ namespace FlashNote
             ViewFilter filter,
             string query,
             HashSet<ulong> alreadyMatchedIds,
-            CancellationToken token)
+            CancellationToken token,
+            string tagFilter = null)
         {
             var extraMatches = new List<NoteMeta>();
             if (string.IsNullOrWhiteSpace(query) || query.Trim().Length < 2)
                 return extraMatches;
 
             string q = query.Trim();
+            bool hasTag = !string.IsNullOrEmpty(tagFilter);
 
             // Snapshot list safely to avoid lock contention with UI edits
             List<NoteMeta> snapshot;
@@ -415,6 +482,9 @@ namespace FlashNote
                     if (m.IsTrashed) continue;
                     if (filter == ViewFilter.Pinned && !m.IsPinned) continue;
                 }
+
+                if (hasTag && !NoteHasTag(m, tagFilter))
+                    continue;
 
                 if (alreadyMatchedIds != null && alreadyMatchedIds.Contains(m.Id))
                     continue;
@@ -478,8 +548,8 @@ namespace FlashNote
                     {
                         var fi = new FileInfo(file);
                         string text = ReadHeadForMeta(file);
-                        string title, preview;
-                        ExtractMeta(text, out title, out preview);
+                        string title, preview, tags;
+                        ExtractMeta(text, out title, out preview, out tags);
                         var meta = new NoteMeta
                         {
                             Id = id,
@@ -488,7 +558,8 @@ namespace FlashNote
                             Flags = NoteFlags.None,
                             ByteSize = (int)Math.Min(int.MaxValue, fi.Length),
                             Title = title,
-                            Preview = preview
+                            Preview = preview,
+                            TagsCsv = tags
                         };
                         _notesById[id] = meta;
                         _allNotes.Add(meta);
@@ -563,10 +634,17 @@ namespace FlashNote
 
         public static void ExtractMeta(string content, out string title, out string preview)
         {
+            string unusedTags;
+            ExtractMeta(content, out title, out preview, out unusedTags);
+        }
+
+        public static void ExtractMeta(string content, out string title, out string preview, out string tagsCsv)
+        {
             if (string.IsNullOrEmpty(content))
             {
                 title = "Untitled Note";
                 preview = string.Empty;
+                tagsCsv = string.Empty;
                 return;
             }
 
@@ -586,7 +664,6 @@ namespace FlashNote
                 {
                     if (firstLine == null)
                     {
-                        // Strip leading markdown '#' heading markers for crisp title display
                         int h = 0;
                         while (h < rawLine.Length && rawLine[h] == '#') h++;
                         if (h > 0 && h < rawLine.Length && rawLine[h] == ' ')
@@ -609,6 +686,56 @@ namespace FlashNote
 
             title = string.IsNullOrEmpty(firstLine) ? "Untitled Note" : firstLine;
             preview = previewSb.ToString();
+            tagsCsv = ExtractTagsCsv(content);
+        }
+
+        public static string ExtractTagsCsv(string content)
+        {
+            if (string.IsNullOrEmpty(content)) return string.Empty;
+            int scanLen = Math.Min(content.Length, 16384);
+            HashSet<string> seen = null;
+            var sb = new StringBuilder(64);
+            for (int i = 0; i < scanLen; i++)
+            {
+                if (content[i] != '#') continue;
+                if (i > 0 && !char.IsWhiteSpace(content[i - 1])) continue;
+                int start = i + 1;
+                if (start >= scanLen) break;
+
+                bool hasLetter = false;
+                int end = start;
+                while (end < scanLen && end - start < 32)
+                {
+                    char c = content[end];
+                    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))
+                    {
+                        hasLetter = true;
+                        end++;
+                    }
+                    else if ((c >= '0' && c <= '9') || c == '_' || c == '-')
+                    {
+                        end++;
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+
+                if (hasLetter && end > start)
+                {
+                    string tag = content.Substring(start, end - start).ToLowerInvariant();
+                    if (seen == null) seen = new HashSet<string>(StringComparer.Ordinal);
+                    if (seen.Add(tag))
+                    {
+                        if (sb.Length > 0) sb.Append(',');
+                        sb.Append(tag);
+                        if (seen.Count >= 16) break;
+                    }
+                }
+                i = end;
+            }
+            return sb.ToString();
         }
 
         public void Dispose()
@@ -660,14 +787,14 @@ namespace FlashNote
                 ulong magic = br.ReadUInt64();
                 int version = br.ReadInt32();
                 int count = br.ReadInt32();
-                if (magic != IndexMagic || version != IndexVersion || count < 0)
+                if (magic != IndexMagic || (version != IndexVersion && version != 1) || count < 0)
                     return;
 
                 _allNotes.Capacity = Math.Max(_allNotes.Capacity, count);
                 for (int i = 0; i < count; i++)
                 {
                     if (ms.Position >= ms.Length) break;
-                    NoteMeta meta = ReadMetaRecord(br);
+                    NoteMeta meta = ReadMetaRecord(br, version);
                     _notesById[meta.Id] = meta;
                     _allNotes.Add(meta);
                     if (meta.Id >= _nextId) _nextId = meta.Id + 1;
@@ -699,7 +826,7 @@ namespace FlashNote
                     byte op = br.ReadByte();
                     if (op == OpUpsert)
                     {
-                        NoteMeta meta = ReadMetaRecord(br);
+                        NoteMeta meta = ReadMetaRecord(br, IndexVersion);
                         NoteMeta existing;
                         if (_notesById.TryGetValue(meta.Id, out existing))
                         {
@@ -709,6 +836,7 @@ namespace FlashNote
                             existing.ByteSize = meta.ByteSize;
                             existing.Title = meta.Title;
                             existing.Preview = meta.Preview;
+                            existing.TagsCsv = meta.TagsCsv;
                         }
                         else
                         {
@@ -807,8 +935,10 @@ namespace FlashNote
         {
             byte[] titleBytes = Utf8NoBom.GetBytes(m.Title ?? string.Empty);
             byte[] prevBytes = Utf8NoBom.GetBytes(m.Preview ?? string.Empty);
+            byte[] tagsBytes = Utf8NoBom.GetBytes(m.TagsCsv ?? string.Empty);
             ushort tLen = (ushort)Math.Min(ushort.MaxValue, titleBytes.Length);
             ushort pLen = (ushort)Math.Min(ushort.MaxValue, prevBytes.Length);
+            ushort tagLen = (ushort)Math.Min(ushort.MaxValue, tagsBytes.Length);
 
             bw.Write(m.Id);
             bw.Write(m.CreatedUtcTicks);
@@ -819,9 +949,11 @@ namespace FlashNote
             if (tLen > 0) bw.Write(titleBytes, 0, tLen);
             bw.Write(pLen);
             if (pLen > 0) bw.Write(prevBytes, 0, pLen);
+            bw.Write(tagLen);
+            if (tagLen > 0) bw.Write(tagsBytes, 0, tagLen);
         }
 
-        private static NoteMeta ReadMetaRecord(BinaryReader br)
+        private static NoteMeta ReadMetaRecord(BinaryReader br, int version)
         {
             var m = new NoteMeta();
             m.Id = br.ReadUInt64();
@@ -833,6 +965,15 @@ namespace FlashNote
             m.Title = tLen > 0 ? Utf8NoBom.GetString(br.ReadBytes(tLen)) : "Untitled Note";
             ushort pLen = br.ReadUInt16();
             m.Preview = pLen > 0 ? Utf8NoBom.GetString(br.ReadBytes(pLen)) : string.Empty;
+            if (version >= 2 && br.BaseStream.Position + 2 <= br.BaseStream.Length)
+            {
+                ushort tagLen = br.ReadUInt16();
+                m.TagsCsv = tagLen > 0 ? Utf8NoBom.GetString(br.ReadBytes(tagLen)) : string.Empty;
+            }
+            else
+            {
+                m.TagsCsv = string.Empty;
+            }
             return m;
         }
 

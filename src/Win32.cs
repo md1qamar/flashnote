@@ -101,15 +101,25 @@ namespace FlashNote
         public const uint EM_GETSEL = 0x00B0;
         public const uint EM_SETSEL = 0x00B1;
         public const uint EM_SETRECT = 0x00B3;
-        public const uint EM_REPLACESEL = 0x00C2;
         public const uint EM_GETMODIFY = 0x00B8;
         public const uint EM_SETMODIFY = 0x00B9;
+        public const uint EM_LINEFROMCHAR = 0x00C9;
+        public const uint EM_LINEINDEX = 0x00BB;
+        public const uint EM_LINELENGTH = 0x00C1;
+        public const uint EM_GETFIRSTVISIBLELINE = 0x00CE;
+        public const uint EM_REPLACESEL = 0x00C2;
         public const uint EM_UNDO = 0x00C7;
         public const uint EM_EMPTYUNDOBUFFER = 0x00CD;
         public const uint EM_SETMARGINS = 0x00D3;
         public const uint EM_SETCUEBANNER = 0x1501;
 
         public const uint EM_EXLIMITTEXT = 0x0435;
+        public const uint EM_EXLINEFROMCHAR = 0x0436;
+        public const uint EM_EXSETSEL = 0x0437;
+        public const uint EM_EXGETSEL = 0x0434;
+        public const uint EM_GETOLEINTERFACE = 0x043C;
+        public const uint EM_HIDESELECTION = 0x043F;
+        public const uint EM_PASTESPECIAL = 0x0440;
         public const uint EM_SETBKGNDCOLOR = 0x0443;
         public const uint EM_SETCHARFORMAT = 0x0444;
         public const uint EM_SETEVENTMASK = 0x0445;
@@ -122,18 +132,29 @@ namespace FlashNote
         public const uint EM_GETZOOM = 0x04E0;
 
         public const int TM_PLAINTEXT = 1;
+        public const int TM_RICHTEXT = 2;
         public const int TM_MULTILEVELUNDO = 8;
         public const int TM_MULTICODEPAGE = 32;
 
+        public const uint CF_UNICODETEXT = 13;
+
         public const uint EN_CHANGE = 0x0300;
         public const uint ENM_CHANGE = 0x00000001;
+        public const uint ENM_SCROLL = 0x00000004;
         public const uint ENM_LINK = 0x04000000;
         public const uint EN_LINK = 0x070B;
 
+        public const uint SCF_SELECTION = 0x0001;
         public const uint SCF_ALL = 0x0004;
+        public const uint CFM_BOLD = 0x00000001;
+        public const uint CFM_ITALIC = 0x00000002;
+        public const uint CFM_STRIKEOUT = 0x00000008;
         public const uint CFM_COLOR = 0x40000000;
         public const uint CFM_FACE = 0x20000000;
         public const uint CFM_SIZE = 0x80000000;
+        public const uint CFE_BOLD = 0x0001;
+        public const uint CFE_ITALIC = 0x0002;
+        public const uint CFE_STRIKEOUT = 0x0008;
 
         public const uint SW_HIDE = 0;
         public const uint SW_SHOWNORMAL = 1;
@@ -142,11 +163,17 @@ namespace FlashNote
         public const uint SW_RESTORE = 9;
         public const uint SW_SHOW = 5;
 
+        public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        public static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
+
         public const uint SWP_NOSIZE = 0x0001;
         public const uint SWP_NOMOVE = 0x0002;
         public const uint SWP_NOZORDER = 0x0004;
         public const uint SWP_NOACTIVATE = 0x0010;
         public const uint SWP_FRAMECHANGED = 0x0020;
+
+        public const uint VK_F5 = 0x74;
+        public const uint VK_F11_UNUSED = 0;
 
         public const int GWL_STYLE = -16;
         public const int GWL_EXSTYLE = -20;
@@ -587,6 +614,12 @@ namespace FlashNote
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         public static extern IntPtr SendMessageW(IntPtr hWnd, uint msg, IntPtr wParam, ref RECT lParam);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr SendMessageW(IntPtr hWnd, uint msg, IntPtr wParam, ref CHARRANGE lParam);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr SendMessageW(IntPtr hWnd, uint msg, IntPtr wParam, out IntPtr lParam);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         public static extern IntPtr SendMessageW(IntPtr hWnd, uint msg, IntPtr wParam, ref TEXTRANGEW lParam);

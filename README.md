@@ -1,17 +1,17 @@
 <p align="center">
-  <img src="docs/assets/banner.png" alt="FlashNote — 82 KB Zero-Lag Native Windows Note-Taking Tool" width="100%" />
+  <img src="docs/assets/banner.png" alt="FlashNote — 95 KB Zero-Lag Native Windows Note-Taking Tool" width="100%" />
 </p>
 
 <h1 align="center">FlashNote</h1>
 
 <p align="center">
-  <strong>An 82 KB native Win32 note-taking app for Windows that opens in a blink — and stays O(1) fast even at 10,000+ notes.</strong>
+  <strong>A 95 KB native Win32 note-taking app for Windows that opens in a blink — and stays O(1) fast even at 10,000+ notes.</strong>
 </p>
 
 <p align="center">
   <a href="https://github.com/md1qamar/flashnote/actions/workflows/ci.yml"><img src="https://github.com/md1qamar/flashnote/actions/workflows/ci.yml/badge.svg" alt="Build and Test" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
-  <img src="https://img.shields.io/badge/binary-82_KB-10b981.svg" alt="Binary Size: 82 KB" />
+  <img src="https://img.shields.io/badge/binary-95_KB-10b981.svg" alt="Binary Size: 95 KB" />
   <img src="https://img.shields.io/badge/dependencies-zero-6366f1.svg" alt="Zero Dependencies" />
   <img src="https://img.shields.io/badge/platform-Windows_10_%2F_11_(x64)-0ea5e9.svg" alt="Platform: Windows 10/11 x64" />
 </p>
@@ -27,8 +27,9 @@ Modern note apps ship an entire browser (Electron / WebView2), scan thousands of
 **FlashNote** throws all of that out:
 
 - **Zero Electron. Zero WebView2. Zero WPF/XAML. Zero NuGet packages.**
-- **Pure Win32 API** (`user32`, `gdi32`, `dwmapi`, `msftedit.dll`) compiled to a single **82 KB** executable.
+- **Pure Win32 API** (`user32`, `gdi32`, `dwmapi`, `msftedit.dll`) compiled to a single **95 KB** executable.
 - **O(1) startup and O(1) saves** — startup reads only a compact binary index (`index.bin`) and **one** active note file, never touching the other 9,999 files on disk.
+- **Zero-lag daily workflow** — lightweight Markdown syntax coloring (viewport-only), `#tags` filtering, clickable `- [ ]` checklists, Always-on-Top sticky mode, Daily Notes, and in-note Find & Replace.
 
 ---
 
@@ -49,14 +50,14 @@ Modern note apps ship an entire browser (Electron / WebView2), scan thousands of
 
 ## Observed Benchmarks (Reproducible Locally)
 
-Run `.\build.ps1` on your machine to execute the 34-assertion test suite and 10,000-note benchmark (`tests/NoteStoreTests.cs`):
+Run `.\build.ps1` on your machine to execute the 40-assertion test suite and 10,000-note benchmark (`tests/NoteStoreTests.cs`):
 
 | Operation | Measured Result | How It Works |
 | --- | --- | --- |
-| **Executable Size** | **82 KB** (`dist/FlashNote.exe`) | Native Win32 P/Invoke + built-in `.NET 4.8` OS runtime |
-| **10,000-Note Cold Index Load + Sort + Active Body** | **118.40 ms** (`BENCH_10K_INIT_MS`) | Single sequential read of `index.bin` + tail `index.wal` |
-| **10,000-Note Instant Search** | **13.33 ms** (`BENCH_10K_SEARCH_MS`) | In-memory title/preview scan, zero disk I/O |
-| **Single-Note Save (with 10,000 notes on disk)** | **1.47 ms** steady / **2.00 ms** cold | Atomic `MoveFileExW` + ~140-byte CRC WAL append |
+| **Executable Size** | **95 KB** (`dist/FlashNote.exe`) | Native Win32 P/Invoke + built-in `.NET 4.8` OS runtime |
+| **10,000-Note Cold Index Load + Sort + Active Body** | **109.20 ms** (`BENCH_10K_INIT_MS`) | Single sequential read of `index.bin` + tail `index.wal` |
+| **10,000-Note Instant Search** | **12.73 ms** (`BENCH_10K_SEARCH_MS`) | In-memory title/preview/tag scan, zero disk I/O |
+| **Single-Note Save (with 10,000 notes on disk)** | **1.33 ms** steady / **11.24 ms** cold | Atomic `MoveFileExW` + CRC WAL append |
 | **Sidebar Rendering (any note count)** | **O(1) viewport-only** | Double-buffered GDI draws only visible rows |
 | **Re-open from Desktop / Taskbar / `Ctrl+Alt+N`** | **Instant wake** | Single-instance mutex signals existing window via `WM_APP_WAKE` |
 
@@ -66,7 +67,7 @@ Run `.\build.ps1` on your machine to execute the 34-assertion test suite and 10,
 
 | Architecture Aspect | Typical Electron / Vault Apps | FlashNote |
 | --- | --- | --- |
-| **UI Runtime** | Chromium + JS engine (100–300+ MB) | Native Windows Win32 (`82 KB` binary) |
+| **UI Runtime** | Chromium + JS engine (100–300+ MB) | Native Windows Win32 (`95 KB` binary) |
 | **Startup I/O at 10,000 Notes** | Scans `O(N)` files or parses full AST/JSON | Reads 1 compact `index.bin` + 1 active `.md` file |
 | **Editing / Autosave** | Rewrites large JSON/DB or re-indexes vault | Atomic single-file write + 140-byte WAL append |
 | **Sidebar List** | Creates/updates large DOM trees | Virtualized custom Win32 list (`VirtualNoteList`) |
@@ -100,7 +101,7 @@ flowchart LR
 ## Quick Start
 
 ### Option 1: Download Prebuilt Binary (No Install Needed)
-1. Download **`FlashNote.exe`** (`82 KB`) from the [Latest Release](https://github.com/md1qamar/flashnote/releases/latest).
+1. Download **`FlashNote.exe`** (`95 KB`) from the [Latest Release](https://github.com/md1qamar/flashnote/releases/latest).
 2. Double-click `FlashNote.exe` — cursor is immediately ready to type.
 3. Optional: Right-click the taskbar icon while open and select **Pin to taskbar**.
 
@@ -126,9 +127,14 @@ Create Desktop & Start Menu shortcuts:
 | Shortcut | Action |
 | --- | --- |
 | `Ctrl+N` | New note (focuses editor immediately) |
-| `Ctrl+F` / `Ctrl+K` | Focus search bar |
+| `Ctrl+F` / `Ctrl+K` | Focus global note search (supports `#tag`) |
+| `Ctrl+H` | In-note **Find & Replace** bar |
+| `Ctrl+Shift+D` | Open or create today's **Daily Note** (`yyyy-MM-dd`) |
+| `F5` | Insert current timestamp (`yyyy-MM-dd HH:mm`) |
+| `Ctrl+Enter` / Click | Toggle `- [ ]` ↔ `- [x]` checklist item |
+| `Ctrl+Shift+A` | Toggle **Always on Top** (floating sticky mode) |
 | `Enter` (in search) | Open top match and focus editor |
-| `Esc` | Clear search, or hide to tray if Tray Mode is ON |
+| `Esc` | Close Find bar, clear search/tag filter, or hide to tray |
 | `Ctrl+P` | Pin / Unpin current note |
 | `Ctrl+S` | Force save & compact WAL immediately |
 | `Ctrl+D` | Move to Trash (or Restore in Trash view) |

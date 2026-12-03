@@ -32,6 +32,7 @@ namespace FlashNote
         public int ByteSize;
         public string Title;
         public string Preview;
+        public string TagsCsv;
 
         public bool IsPinned
         {
@@ -60,6 +61,7 @@ namespace FlashNote
         public int SidebarWidth = 260;
         public bool ZenMode = false;
         public bool TrayMode = false;
+        public bool AlwaysOnTop = false;
         public bool MonoFont = false;
         public int FontSizePt = 11;
         public ulong LastNoteId = 0;

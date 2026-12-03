@@ -15,9 +15,12 @@ namespace FlashNote
 
         private const int IdSearchEdit = 1001;
         private const int IdEditor = 1002;
+        private const int IdFindEdit = 1003;
+        private const int IdReplaceEdit = 1004;
 
         private const int TimerSaveId = 1;
         private const int TimerSearchBodyId = 2;
+        private const int TimerHighlightId = 3;
         private const int HotkeyWakeId = 1;
         private const uint TrayIconId = 1;
 
@@ -39,6 +42,10 @@ namespace FlashNote
         private const int CmdMoreRebuildIndex = 3010;
         private const int CmdMoreEmptyTrash = 3011;
         private const int CmdMoreQuit = 3012;
+        private const int CmdMoreAlwaysOnTop = 3013;
+        private const int CmdMoreDailyNote = 3014;
+        private const int CmdMoreFindReplace = 3015;
+        private const int CmdMoreToggleCheck = 3016;
 
         private const int CmdTrayOpen = 4001;
         private const int CmdTrayNew = 4002;
@@ -54,11 +61,17 @@ namespace FlashNote
             FilterAll,
             FilterPinned,
             FilterTrash,
+            FilterTag,
+            AlwaysOnTop,
             Zen,
             Tray,
             Theme,
             More,
-            ClearSearch
+            ClearSearch,
+            FindNext,
+            FindReplaceOne,
+            FindReplaceAll,
+            FindClose
         }
 
         private struct UiButton
@@ -82,17 +95,27 @@ namespace FlashNote
         private IntPtr _hwnd;
         private IntPtr _searchHwnd;
         private IntPtr _editorHwnd;
+        private IntPtr _findEditHwnd;
+        private IntPtr _replaceEditHwnd;
         private IntPtr _appIcon;
+        private object _tomDoc;
         private VirtualNoteList _list;
 
         private int _clientW;
         private int _clientH;
         private int _headerH;
         private int _statusH;
+        private int _findBarH;
         private int _splitterW;
         private int _splitterX;
         private Win32.RECT _searchBoxRect;
         private Win32.RECT _splitterRect;
+        private Win32.RECT _findBarRect;
+        private Win32.RECT _findInputRect;
+        private Win32.RECT _replaceInputRect;
+        private bool _findBarVisible;
+        private string _findMatchStatus = string.Empty;
+        private string _activeTagFilter;
 
         private readonly List<UiButton> _buttons = new List<UiButton>(12);
         private int _headerDividerX = -1;
@@ -189,6 +212,7 @@ namespace FlashNote
 
             CreateChildControls(hInst);
             ApplyThemeToControls();
+            ApplyAlwaysOnTop();
 
             // Register global quick-wake hotkey Ctrl+Alt+N
             Win32.RegisterHotKey(_hwnd, HotkeyWakeId, Win32.MOD_CONTROL | Win32.MOD_ALT | Win32.MOD_NOREPEAT, 'N');
@@ -268,28 +292,42 @@ namespace FlashNote
                 {
                     if (vk == 'N' && !shift) { StartNewDraftNote(true); return true; }
                     if ((vk == 'F' || vk == 'K') && !shift) { FocusSearch(); return true; }
+                    if (vk == 'H' && !shift) { OpenFindReplaceBar(true); return true; }
                     if (vk == 'P' && !shift) { TogglePinActive(); return true; }
                     if (vk == 'S' && !shift) { ForceSaveAndCompact(); return true; }
                     if (vk == 'B' && !shift) { ToggleZenMode(); return true; }
                     if (vk == 'M' && !shift) { ToggleMonoFont(); return true; }
                     if (vk == 'D' && !shift) { ToggleTrashActive(); return true; }
+                    if (vk == 'D' && shift) { OpenDailyNote(); return true; }
+                    if (vk == 'A' && shift) { ToggleAlwaysOnTop(); return true; }
                     if (vk == 'Q' && !shift) { QuitCompletely(); return true; }
                     if (vk == 'T' && shift) { ToggleTheme(); return true; }
                     if (vk == 0xBB /* VK_OEM_PLUS */) { AdjustFontSize(1); return true; }
                     if (vk == 0xBD /* VK_OEM_MINUS */) { AdjustFontSize(-1); return true; }
                     if (vk == '0') { ResetFontSize(); return true; }
 
-                    // Ctrl+A / Ctrl+Backspace inside Win32 EDIT search box
-                    if (msg.hwnd == _searchHwnd)
+                    if (msg.hwnd == _editorHwnd && vk == 'V')
+                    {
+                        Win32.SendMessageW(_editorHwnd, Win32.EM_PASTESPECIAL, (IntPtr)Win32.CF_UNICODETEXT, IntPtr.Zero);
+                        return true;
+                    }
+                    if (msg.hwnd == _editorHwnd && vk == Win32.VK_RETURN && !shift)
+                    {
+                        ToggleChecklistCurrentLine();
+                        return true;
+                    }
+
+                    // Ctrl+A / Ctrl+Backspace inside Win32 EDIT boxes
+                    if (msg.hwnd == _searchHwnd || msg.hwnd == _findEditHwnd || msg.hwnd == _replaceEditHwnd)
                     {
                         if (vk == 'A')
                         {
-                            Win32.SendMessageW(_searchHwnd, Win32.EM_SETSEL, IntPtr.Zero, (IntPtr)(-1));
+                            Win32.SendMessageW(msg.hwnd, Win32.EM_SETSEL, IntPtr.Zero, (IntPtr)(-1));
                             return true;
                         }
                         if (vk == Win32.VK_BACK)
                         {
-                            DeletePreviousWordInSearch();
+                            DeletePreviousWordInEdit(msg.hwnd);
                             return true;
                         }
                     }
@@ -297,14 +335,39 @@ namespace FlashNote
 
                 if (!ctrl && !alt)
                 {
+                    if (vk == Win32.VK_F5 && msg.hwnd == _editorHwnd) { InsertTimestamp(); return true; }
                     if (vk == Win32.VK_F11) { ToggleZenMode(); return true; }
-                    if (vk == Win32.VK_F3) { FocusSearch(); return true; }
+                    if (vk == Win32.VK_F3)
+                    {
+                        if (_findBarVisible) FindInEditor(shift);
+                        else FocusSearch();
+                        return true;
+                    }
+                    if (vk == Win32.VK_TAB && (msg.hwnd == _findEditHwnd || msg.hwnd == _replaceEditHwnd))
+                    {
+                        Win32.SetFocus(msg.hwnd == _findEditHwnd ? _replaceEditHwnd : _findEditHwnd);
+                        return true;
+                    }
                     if (vk == Win32.VK_ESCAPE)
                     {
+                        if (_findBarVisible && (msg.hwnd == _findEditHwnd || msg.hwnd == _replaceEditHwnd || msg.hwnd == _editorHwnd))
+                        {
+                            CloseFindReplaceBar();
+                            return true;
+                        }
                         string q = Win32.GetControlText(_searchHwnd);
                         if (!string.IsNullOrEmpty(q))
                         {
                             ClearSearch();
+                            Win32.SetFocus(_editorHwnd);
+                            return true;
+                        }
+                        if (!string.IsNullOrEmpty(_activeTagFilter))
+                        {
+                            _activeTagFilter = null;
+                            RefreshVisibleNotes(false);
+                            RebuildHeaderButtons(_theme.Dpi);
+                            InvalidateHeader();
                             Win32.SetFocus(_editorHwnd);
                             return true;
                         }
@@ -328,7 +391,26 @@ namespace FlashNote
                         Win32.SetFocus(_editorHwnd);
                         return true;
                     }
+                    if (vk == Win32.VK_RETURN && msg.hwnd == _findEditHwnd)
+                    {
+                        FindInEditor(shift);
+                        return true;
+                    }
+                    if (vk == Win32.VK_RETURN && msg.hwnd == _replaceEditHwnd)
+                    {
+                        ReplaceCurrentInEditor();
+                        return true;
+                    }
                 }
+            }
+            else if (msg.message == Win32.WM_LBUTTONUP && msg.hwnd == _editorHwnd)
+            {
+                // Click on checklist prefix '- [ ]' or '- [x]' toggles checkbox
+                TryToggleChecklistOnClick();
+            }
+            else if (msg.message == Win32.WM_MOUSEWHEEL && msg.hwnd == _editorHwnd)
+            {
+                Win32.SetTimer(_hwnd, (UIntPtr)TimerHighlightId, 40, IntPtr.Zero);
             }
             return false;
         }
@@ -365,11 +447,33 @@ namespace FlashNote
                 _hwnd, (IntPtr)IdEditor, hInst, IntPtr.Zero);
 
             Win32.SendMessageW(_editorHwnd, Win32.EM_SETTEXTMODE,
-                (IntPtr)(Win32.TM_PLAINTEXT | Win32.TM_MULTILEVELUNDO | Win32.TM_MULTICODEPAGE), IntPtr.Zero);
+                (IntPtr)(Win32.TM_RICHTEXT | Win32.TM_MULTILEVELUNDO | Win32.TM_MULTICODEPAGE), IntPtr.Zero);
             Win32.SendMessageW(_editorHwnd, Win32.EM_EXLIMITTEXT, IntPtr.Zero, (IntPtr)(64 * 1024 * 1024));
             Win32.SendMessageW(_editorHwnd, Win32.EM_AUTOURLDETECT, (IntPtr)1, IntPtr.Zero);
             Win32.SendMessageW(_editorHwnd, Win32.EM_SETEVENTMASK, IntPtr.Zero,
-                (IntPtr)(Win32.ENM_CHANGE | Win32.ENM_LINK));
+                (IntPtr)(Win32.ENM_CHANGE | Win32.ENM_LINK | Win32.ENM_SCROLL));
+
+            IntPtr olePtr;
+            if (Win32.SendMessageW(_editorHwnd, Win32.EM_GETOLEINTERFACE, IntPtr.Zero, out olePtr) != IntPtr.Zero && olePtr != IntPtr.Zero)
+            {
+                try { _tomDoc = Marshal.GetObjectForIUnknown(olePtr); }
+                catch { _tomDoc = null; }
+                finally { Marshal.Release(olePtr); }
+            }
+
+            _findEditHwnd = Win32.CreateWindowExW(
+                0, "EDIT", string.Empty,
+                Win32.WS_CHILD | Win32.ES_LEFT | Win32.ES_AUTOHSCROLL | Win32.WS_TABSTOP,
+                0, 0, 140, 22,
+                _hwnd, (IntPtr)IdFindEdit, hInst, IntPtr.Zero);
+            Win32.SendMessageW(_findEditHwnd, Win32.EM_SETCUEBANNER, (IntPtr)1, "Find in note...");
+
+            _replaceEditHwnd = Win32.CreateWindowExW(
+                0, "EDIT", string.Empty,
+                Win32.WS_CHILD | Win32.ES_LEFT | Win32.ES_AUTOHSCROLL | Win32.WS_TABSTOP,
+                0, 0, 140, 22,
+                _hwnd, (IntPtr)IdReplaceEdit, hInst, IntPtr.Zero);
+            Win32.SendMessageW(_replaceEditHwnd, Win32.EM_SETCUEBANNER, (IntPtr)1, "Replace with...");
         }
 
         private void ApplyThemeToControls()
@@ -380,13 +484,21 @@ namespace FlashNote
             Win32.DwmSetWindowAttribute(_hwnd, Win32.DWMWA_WINDOW_CORNER_PREFERENCE, ref cornerPref, 4);
 
             Win32.SendMessageW(_searchHwnd, Win32.WM_SETFONT, _theme.FontUi, (IntPtr)1);
+            Win32.SendMessageW(_findEditHwnd, Win32.WM_SETFONT, _theme.FontUi, (IntPtr)1);
+            Win32.SendMessageW(_replaceEditHwnd, Win32.WM_SETFONT, _theme.FontUi, (IntPtr)1);
             Win32.SetWindowTheme(_editorHwnd, _theme.IsDark ? "DarkMode_Explorer" : "Explorer", null);
             Win32.SendMessageW(_editorHwnd, Win32.EM_SETBKGNDCOLOR, IntPtr.Zero, (IntPtr)_theme.EditorBg);
             ApplyEditorCharFormat();
+            ApplyMarkdownStyling();
 
             if (_list != null) _list.ApplyScrollbarTheme();
             Win32.InvalidateRect(_hwnd, IntPtr.Zero, false);
             Win32.InvalidateRect(_searchHwnd, IntPtr.Zero, true);
+            if (_findBarVisible)
+            {
+                Win32.InvalidateRect(_findEditHwnd, IntPtr.Zero, true);
+                Win32.InvalidateRect(_replaceEditHwnd, IntPtr.Zero, true);
+            }
         }
 
         private void ApplyEditorCharFormat()
@@ -426,6 +538,7 @@ namespace FlashNote
             uint dpi = _theme.Dpi;
             _headerH = Win32.Scale(42, dpi);
             _statusH = Win32.Scale(24, dpi);
+            _findBarH = _findBarVisible ? Win32.Scale(36, dpi) : 0;
             _splitterW = Win32.Scale(4, dpi);
 
             int bodyTop = _headerH;
@@ -471,11 +584,38 @@ namespace FlashNote
                 };
             }
 
-            // Editor
+            // Editor + optional bottom Find/Replace strip
             int editorX = _settings.ZenMode ? 0 : sidebarW + _splitterW;
             int editorW = Math.Max(100, _clientW - editorX);
-            Win32.MoveWindow(_editorHwnd, editorX, bodyTop, editorW, bodyH, true);
-            UpdateEditorMargins(editorW, bodyH, dpi);
+            int editorH = Math.Max(40, bodyH - _findBarH);
+            Win32.MoveWindow(_editorHwnd, editorX, bodyTop, editorW, editorH, true);
+            UpdateEditorMargins(editorW, editorH, dpi);
+
+            if (_findBarVisible)
+            {
+                int barTop = bodyTop + editorH;
+                _findBarRect = new Win32.RECT { Left = editorX, Top = barTop, Right = editorX + editorW, Bottom = barTop + _findBarH };
+                int boxH = Win32.Scale(24, dpi);
+                int boxY = barTop + (_findBarH - boxH) / 2;
+                int inputW = Math.Max(80, Math.Min(Win32.Scale(170, dpi), (editorW - Win32.Scale(250, dpi)) / 2));
+                int fx = editorX + Win32.Scale(10, dpi);
+                _findInputRect = new Win32.RECT { Left = fx, Top = boxY, Right = fx + inputW, Bottom = boxY + boxH };
+                int rx = _findInputRect.Right + Win32.Scale(6, dpi);
+                _replaceInputRect = new Win32.RECT { Left = rx, Top = boxY, Right = rx + inputW, Bottom = boxY + boxH };
+
+                Win32.MoveWindow(_findEditHwnd, _findInputRect.Left + editPadX, _findInputRect.Top + editPadY,
+                    Math.Max(20, inputW - editPadX * 2), Math.Max(14, boxH - editPadY * 2), true);
+                Win32.MoveWindow(_replaceEditHwnd, _replaceInputRect.Left + editPadX, _replaceInputRect.Top + editPadY,
+                    Math.Max(20, inputW - editPadX * 2), Math.Max(14, boxH - editPadY * 2), true);
+                Win32.ShowWindow(_findEditHwnd, Win32.SW_SHOW);
+                Win32.ShowWindow(_replaceEditHwnd, Win32.SW_SHOW);
+            }
+            else
+            {
+                _findBarRect = new Win32.RECT();
+                Win32.ShowWindow(_findEditHwnd, Win32.SW_HIDE);
+                Win32.ShowWindow(_replaceEditHwnd, Win32.SW_HIDE);
+            }
 
             RebuildHeaderButtons(dpi);
             Win32.InvalidateRect(_hwnd, IntPtr.Zero, false);
@@ -535,17 +675,18 @@ namespace FlashNote
 
             // Right-aligned utility buttons first so we know max right boundary
             int rightCursor = _clientW - Win32.Scale(10, dpi);
-            ButtonId[] rightIds = { ButtonId.More, ButtonId.Theme, ButtonId.Tray, ButtonId.Zen };
+            ButtonId[] rightIds = { ButtonId.More, ButtonId.Theme, ButtonId.Tray, ButtonId.Zen, ButtonId.AlwaysOnTop };
             string[] rightLabels =
             {
                 "Menu",
                 _settings.DarkMode ? "Light" : "Dark",
                 "Tray",
-                "Zen"
+                "Zen",
+                "Top"
             };
-            bool[] rightActive = { false, false, _settings.TrayMode, _settings.ZenMode };
+            bool[] rightActive = { false, false, _settings.TrayMode, _settings.ZenMode, _settings.AlwaysOnTop };
 
-            var rightButtons = new List<UiButton>(4);
+            var rightButtons = new List<UiButton>(5);
             for (int i = 0; i < rightIds.Length; i++)
             {
                 int w = MeasureButtonWidth(rightLabels[i], dpi);
@@ -570,14 +711,41 @@ namespace FlashNote
 
             _headerDividerX = x + Win32.Scale(2, dpi);
             x += Win32.Scale(10, dpi);
-            AddButtonIfFits(ref x, rightCursor, top, bottom, gap, dpi, ButtonId.FilterAll, "All", _filter == ViewFilter.All, false, true);
+            AddButtonIfFits(ref x, rightCursor, top, bottom, gap, dpi, ButtonId.FilterAll, "All", _filter == ViewFilter.All && string.IsNullOrEmpty(_activeTagFilter), false, true);
             AddButtonIfFits(ref x, rightCursor, top, bottom, gap, dpi, ButtonId.FilterPinned, "Pinned", _filter == ViewFilter.Pinned, false, true);
             AddButtonIfFits(ref x, rightCursor, top, bottom, gap, dpi, ButtonId.FilterTrash, "Trash", _filter == ViewFilter.Trash, false, true);
+            string tagLabel = string.IsNullOrEmpty(_activeTagFilter) ? "Tags" : ("#" + _activeTagFilter);
+            AddButtonIfFits(ref x, rightCursor, top, bottom, gap, dpi, ButtonId.FilterTag, tagLabel, !string.IsNullOrEmpty(_activeTagFilter), false, true);
             if (_headerDividerX >= rightCursor - Win32.Scale(6, dpi)) _headerDividerX = -1;
 
             for (int i = rightButtons.Count - 1; i >= 0; i--)
             {
                 _buttons.Add(rightButtons[i]);
+            }
+
+            if (_findBarVisible)
+            {
+                int bx = _replaceInputRect.Right + Win32.Scale(8, dpi);
+                int fTop = _findInputRect.Top;
+                int fBot = _findInputRect.Bottom;
+                int closeW = Win32.Scale(24, dpi);
+                int maxBx = _findBarRect.Right - Win32.Scale(10, dpi) - closeW - gap;
+                AddButtonIfFits(ref bx, maxBx, fTop, fBot, gap, dpi, ButtonId.FindNext, "Next", false, false, true);
+                AddButtonIfFits(ref bx, maxBx, fTop, fBot, gap, dpi, ButtonId.FindReplaceOne, "Replace", false, false, true);
+                AddButtonIfFits(ref bx, maxBx, fTop, fBot, gap, dpi, ButtonId.FindReplaceAll, "All", false, false, true);
+                _buttons.Add(new UiButton
+                {
+                    Id = ButtonId.FindClose,
+                    Rect = new Win32.RECT
+                    {
+                        Left = _findBarRect.Right - Win32.Scale(10, dpi) - closeW,
+                        Top = fTop,
+                        Right = _findBarRect.Right - Win32.Scale(10, dpi),
+                        Bottom = fBot
+                    },
+                    Label = "×",
+                    Enabled = true
+                });
             }
         }
 
@@ -607,7 +775,7 @@ namespace FlashNote
                 Win32.SIZE sz;
                 Win32.GetTextExtentPoint32W(hdc, label, label.Length, out sz);
                 Win32.SelectObject(hdc, old);
-                return sz.cx + Win32.Scale(18, dpi);
+                return sz.cx + Win32.Scale(14, dpi);
             }
             finally
             {
@@ -665,7 +833,7 @@ namespace FlashNote
                     }
 
                 case Win32.WM_CTLCOLOREDIT:
-                    if (lParam == _searchHwnd)
+                    if (lParam == _searchHwnd || lParam == _findEditHwnd || lParam == _replaceEditHwnd)
                     {
                         Win32.SetTextColor(wParam, _theme.TextPrimary);
                         Win32.SetBkMode(wParam, Win32.TRANSPARENT);
@@ -792,10 +960,20 @@ namespace FlashNote
                 UpdateTextStats();
                 InvalidateStatus();
                 Win32.SetTimer(_hwnd, (UIntPtr)TimerSaveId, 350, IntPtr.Zero);
+                Win32.SetTimer(_hwnd, (UIntPtr)TimerHighlightId, 35, IntPtr.Zero);
+            }
+            else if (id == IdEditor && code == 0x0602 /* EN_VSCROLL */)
+            {
+                Win32.SetTimer(_hwnd, (UIntPtr)TimerHighlightId, 25, IntPtr.Zero);
             }
             else if (id == IdSearchEdit && code == Win32.EN_CHANGE && !_suppressSearchChange)
             {
                 OnSearchChanged();
+            }
+            else if (id == IdFindEdit && code == Win32.EN_CHANGE)
+            {
+                UpdateFindMatchCount();
+                InvalidateHeader();
             }
         }
 
@@ -848,6 +1026,11 @@ namespace FlashNote
                 Win32.KillTimer(_hwnd, (UIntPtr)TimerSearchBodyId);
                 TriggerAsyncBodySearch();
             }
+            else if (timerId == TimerHighlightId)
+            {
+                Win32.KillTimer(_hwnd, (UIntPtr)TimerHighlightId);
+                ApplyMarkdownStyling();
+            }
         }
 
         private void OnSearchChanged()
@@ -878,6 +1061,7 @@ namespace FlashNote
             CancellationToken token = _searchCts.Token;
             int gen = _searchGen;
             ViewFilter filterSnap = _filter;
+            string tagSnap = _activeTagFilter;
 
             var alreadyMatched = new HashSet<ulong>();
             for (int i = 0; i < _visibleNotes.Count; i++)
@@ -885,7 +1069,7 @@ namespace FlashNote
 
             ThreadPool.QueueUserWorkItem(_ =>
             {
-                List<NoteMeta> extra = _store.SearchFullBodies(filterSnap, q, alreadyMatched, token);
+                List<NoteMeta> extra = _store.SearchFullBodies(filterSnap, q, alreadyMatched, token, tagSnap);
                 if (token.IsCancellationRequested || extra.Count == 0) return;
 
                 lock (_searchResultLock)
@@ -1031,10 +1215,12 @@ namespace FlashNote
             {
                 Win32.SetWindowTextW(_editorHwnd, text ?? string.Empty);
                 ApplyEditorCharFormat();
+                ApplyMarkdownStyling();
                 Win32.SendMessageW(_editorHwnd, Win32.EM_SETSEL, IntPtr.Zero, IntPtr.Zero);
                 Win32.SendMessageW(_editorHwnd, Win32.EM_SETMODIFY, IntPtr.Zero, IntPtr.Zero);
                 Win32.SendMessageW(_editorHwnd, Win32.EM_EMPTYUNDOBUFFER, IntPtr.Zero, IntPtr.Zero);
                 UpdateTextStats(text ?? string.Empty);
+                if (_findBarVisible) UpdateFindMatchCount();
             }
             finally
             {
@@ -1045,7 +1231,7 @@ namespace FlashNote
         private void RefreshVisibleNotes(bool preserveScroll)
         {
             string query = Win32.GetControlText(_searchHwnd);
-            _visibleNotes = _store.Query(_filter, _settings.Sort, query);
+            _visibleNotes = _store.Query(_filter, _settings.Sort, query, _activeTagFilter);
             _list.SetItems(_visibleNotes, _activeNoteId, preserveScroll);
         }
 
@@ -1174,6 +1360,456 @@ namespace FlashNote
             _store.SaveSettings(_settings);
         }
 
+        private void ToggleAlwaysOnTop()
+        {
+            _settings.AlwaysOnTop = !_settings.AlwaysOnTop;
+            ApplyAlwaysOnTop();
+            RebuildHeaderButtons(_theme.Dpi);
+            InvalidateHeader();
+            _statusMessage = _settings.AlwaysOnTop ? "Always on Top ON" : "Always on Top OFF";
+            InvalidateStatus();
+            _store.SaveSettings(_settings);
+        }
+
+        private void ApplyAlwaysOnTop()
+        {
+            if (_hwnd == IntPtr.Zero) return;
+            Win32.SetWindowPos(_hwnd,
+                _settings.AlwaysOnTop ? Win32.HWND_TOPMOST : Win32.HWND_NOTOPMOST,
+                0, 0, 0, 0,
+                Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOACTIVATE);
+        }
+
+        private void OpenDailyNote()
+        {
+            FlushPendingSave();
+            if (_filter == ViewFilter.Trash) _filter = ViewFilter.All;
+            _activeTagFilter = null;
+            bool created;
+            NoteMeta daily = _store.OpenOrCreateDailyNote(DateTime.Now, out created);
+            RefreshVisibleNotes(false);
+            _activeNoteId = 0;
+            SelectNote(daily.Id, true);
+            int len = Win32.GetWindowTextLengthW(_editorHwnd);
+            Win32.SendMessageW(_editorHwnd, Win32.EM_SETSEL, (IntPtr)len, (IntPtr)len);
+            _statusMessage = created ? "Daily note created" : "Opened today's note";
+            InvalidateStatus();
+        }
+
+        private void InsertTimestamp()
+        {
+            string ts = DateTime.Now.ToString("yyyy-MM-dd HH:mm ", CultureInfo.InvariantCulture);
+            Win32.SendMessageW(_editorHwnd, Win32.EM_REPLACESEL, (IntPtr)1, ts);
+        }
+
+        private void TryToggleChecklistOnClick()
+        {
+            var sel = new Win32.CHARRANGE();
+            Win32.SendMessageW(_editorHwnd, Win32.EM_EXGETSEL, IntPtr.Zero, ref sel);
+            if (sel.cpMin != sel.cpMax) return;
+            int lineIdx = (int)Win32.SendMessageW(_editorHwnd, Win32.EM_EXLINEFROMCHAR, IntPtr.Zero, (IntPtr)sel.cpMin);
+            int lineStart = (int)Win32.SendMessageW(_editorHwnd, Win32.EM_LINEINDEX, (IntPtr)lineIdx, IntPtr.Zero);
+            int col = sel.cpMin - lineStart;
+            if (col < 0 || col > 8) return;
+            ToggleChecklistAtLine(lineIdx, lineStart);
+        }
+
+        private void ToggleChecklistCurrentLine()
+        {
+            var sel = new Win32.CHARRANGE();
+            Win32.SendMessageW(_editorHwnd, Win32.EM_EXGETSEL, IntPtr.Zero, ref sel);
+            int lineIdx = (int)Win32.SendMessageW(_editorHwnd, Win32.EM_EXLINEFROMCHAR, IntPtr.Zero, (IntPtr)sel.cpMin);
+            int lineStart = (int)Win32.SendMessageW(_editorHwnd, Win32.EM_LINEINDEX, (IntPtr)lineIdx, IntPtr.Zero);
+            ToggleChecklistAtLine(lineIdx, lineStart);
+        }
+
+        private void ToggleChecklistAtLine(int lineIdx, int lineStart)
+        {
+            int lineLen = (int)Win32.SendMessageW(_editorHwnd, Win32.EM_LINELENGTH, (IntPtr)lineStart, IntPtr.Zero);
+            if (lineLen < 5) return;
+            string line = ReadEditorRange(new Win32.CHARRANGE { cpMin = lineStart, cpMax = lineStart + Math.Min(lineLen, 64) });
+            int i = 0;
+            while (i < line.Length && (line[i] == ' ' || line[i] == '\t')) i++;
+            if (i + 5 > line.Length) return;
+            if ((line[i] != '-' && line[i] != '*') || line[i + 1] != ' ' || line[i + 2] != '[' || line[i + 4] != ']')
+                return;
+
+            char state = line[i + 3];
+            string replacement = (state == 'x' || state == 'X') ? "[ ]" : "[x]";
+            var oldSel = new Win32.CHARRANGE();
+            Win32.SendMessageW(_editorHwnd, Win32.EM_EXGETSEL, IntPtr.Zero, ref oldSel);
+
+            var boxRange = new Win32.CHARRANGE { cpMin = lineStart + i + 2, cpMax = lineStart + i + 5 };
+            Win32.SendMessageW(_editorHwnd, Win32.EM_EXSETSEL, IntPtr.Zero, ref boxRange);
+            Win32.SendMessageW(_editorHwnd, Win32.EM_REPLACESEL, (IntPtr)1, replacement);
+            Win32.SendMessageW(_editorHwnd, Win32.EM_EXSETSEL, IntPtr.Zero, ref oldSel);
+            Win32.SetTimer(_hwnd, (UIntPtr)TimerHighlightId, 10, IntPtr.Zero);
+        }
+
+        private void ShowTagFilterMenu()
+        {
+            UiButton btn;
+            if (!TryGetButton(ButtonId.FilterTag, out btn)) return;
+            var pt = new Win32.POINT { X = btn.Rect.Left, Y = btn.Rect.Bottom + 2 };
+            Win32.ClientToScreen(_hwnd, ref pt);
+
+            Dictionary<string, int> tags = _store.GetTagCounts();
+            var sorted = new List<KeyValuePair<string, int>>(tags);
+            sorted.Sort((a, b) =>
+            {
+                int cmp = b.Value.CompareTo(a.Value);
+                return cmp != 0 ? cmp : string.Compare(a.Key, b.Key, StringComparison.OrdinalIgnoreCase);
+            });
+
+            IntPtr hMenu = Win32.CreatePopupMenu();
+            Win32.AppendMenuW(hMenu, Win32.MF_STRING | (string.IsNullOrEmpty(_activeTagFilter) ? Win32.MF_CHECKED : 0),
+                (UIntPtr)1, "All Tags (Clear Filter)");
+            if (sorted.Count > 0)
+                Win32.AppendMenuW(hMenu, Win32.MF_SEPARATOR, UIntPtr.Zero, null);
+
+            int maxTags = Math.Min(sorted.Count, 25);
+            for (int i = 0; i < maxTags; i++)
+            {
+                string label = "#" + sorted[i].Key + " (" + sorted[i].Value.ToString(CultureInfo.InvariantCulture) + ")";
+                bool isSel = string.Equals(_activeTagFilter, sorted[i].Key, StringComparison.OrdinalIgnoreCase);
+                Win32.AppendMenuW(hMenu, Win32.MF_STRING | (isSel ? Win32.MF_CHECKED : 0), (UIntPtr)(i + 2), label);
+            }
+            if (maxTags == 0)
+                Win32.AppendMenuW(hMenu, Win32.MF_STRING | Win32.MF_GRAYED, (UIntPtr)999, "No #tags yet (type #todo in a note)");
+
+            int cmd = Win32.TrackPopupMenuEx(hMenu, Win32.TPM_RIGHTBUTTON | Win32.TPM_RETURNCMD, pt.X, pt.Y, _hwnd, IntPtr.Zero);
+            Win32.DestroyMenu(hMenu);
+
+            if (cmd == 1)
+            {
+                _activeTagFilter = null;
+            }
+            else if (cmd >= 2 && cmd - 2 < maxTags)
+            {
+                if (_filter == ViewFilter.Trash) _filter = ViewFilter.All;
+                _activeTagFilter = sorted[cmd - 2].Key;
+            }
+            else return;
+
+            RefreshVisibleNotes(false);
+            if (_visibleNotes.Count > 0 && (_activeNoteId == 0 || _list.GetIndexById(_activeNoteId) < 0))
+            {
+                _activeNoteId = 0;
+                SelectNote(_visibleNotes[0].Id, false);
+            }
+            RebuildHeaderButtons(_theme.Dpi);
+            InvalidateHeader();
+            InvalidateStatus();
+        }
+
+        private void OpenFindReplaceBar(bool focusFind)
+        {
+            if (!_findBarVisible)
+            {
+                _findBarVisible = true;
+                LayoutControls();
+            }
+            UpdateFindMatchCount();
+            if (focusFind)
+            {
+                Win32.SetFocus(_findEditHwnd);
+                Win32.SendMessageW(_findEditHwnd, Win32.EM_SETSEL, IntPtr.Zero, (IntPtr)(-1));
+            }
+        }
+
+        private void CloseFindReplaceBar()
+        {
+            if (!_findBarVisible) return;
+            _findBarVisible = false;
+            _findMatchStatus = string.Empty;
+            LayoutControls();
+            Win32.SetFocus(_editorHwnd);
+        }
+
+        private void UpdateFindMatchCount()
+        {
+            string needle = Win32.GetControlText(_findEditHwnd);
+            if (string.IsNullOrEmpty(needle))
+            {
+                _findMatchStatus = string.Empty;
+                return;
+            }
+            string hay = NormalizeNewlines(Win32.GetControlText(_editorHwnd));
+            int count = 0;
+            int idx = 0;
+            while ((idx = hay.IndexOf(needle, idx, StringComparison.OrdinalIgnoreCase)) >= 0)
+            {
+                count++;
+                idx += Math.Max(1, needle.Length);
+            }
+            _findMatchStatus = count == 0 ? "0 matches" : (count.ToString(CultureInfo.InvariantCulture) + (count == 1 ? " match" : " matches"));
+        }
+
+        private void FindInEditor(bool backwards)
+        {
+            string needle = Win32.GetControlText(_findEditHwnd);
+            if (string.IsNullOrEmpty(needle)) { UpdateFindMatchCount(); InvalidateHeader(); return; }
+
+            string hay = NormalizeNewlines(Win32.GetControlText(_editorHwnd));
+            var sel = new Win32.CHARRANGE();
+            Win32.SendMessageW(_editorHwnd, Win32.EM_EXGETSEL, IntPtr.Zero, ref sel);
+
+            int found = -1;
+            if (!backwards)
+            {
+                int start = Math.Min(hay.Length, Math.Max(0, sel.cpMax));
+                found = hay.IndexOf(needle, start, StringComparison.OrdinalIgnoreCase);
+                if (found < 0 && start > 0)
+                    found = hay.IndexOf(needle, 0, StringComparison.OrdinalIgnoreCase);
+            }
+            else
+            {
+                int start = Math.Max(0, sel.cpMin - 1);
+                if (start >= 0 && hay.Length > 0)
+                    found = hay.LastIndexOf(needle, Math.Min(hay.Length - 1, start), StringComparison.OrdinalIgnoreCase);
+                if (found < 0 && hay.Length > 0)
+                    found = hay.LastIndexOf(needle, hay.Length - 1, StringComparison.OrdinalIgnoreCase);
+            }
+
+            UpdateFindMatchCount();
+            if (found >= 0)
+            {
+                var target = new Win32.CHARRANGE { cpMin = found, cpMax = found + needle.Length };
+                Win32.SendMessageW(_editorHwnd, Win32.EM_EXSETSEL, IntPtr.Zero, ref target);
+                Win32.SendMessageW(_editorHwnd, Win32.EM_HIDESELECTION, IntPtr.Zero, IntPtr.Zero);
+            }
+            InvalidateHeader();
+        }
+
+        private void ReplaceCurrentInEditor()
+        {
+            string needle = Win32.GetControlText(_findEditHwnd);
+            if (string.IsNullOrEmpty(needle)) return;
+            string repl = Win32.GetControlText(_replaceEditHwnd);
+
+            var sel = new Win32.CHARRANGE();
+            Win32.SendMessageW(_editorHwnd, Win32.EM_EXGETSEL, IntPtr.Zero, ref sel);
+            string selectedText = ReadEditorRange(sel);
+            if (string.Equals(selectedText, needle, StringComparison.OrdinalIgnoreCase))
+            {
+                Win32.SendMessageW(_editorHwnd, Win32.EM_REPLACESEL, (IntPtr)1, repl);
+            }
+            FindInEditor(false);
+        }
+
+        private void ReplaceAllInEditor()
+        {
+            string needle = Win32.GetControlText(_findEditHwnd);
+            if (string.IsNullOrEmpty(needle)) return;
+            string repl = Win32.GetControlText(_replaceEditHwnd);
+            string hay = NormalizeNewlines(Win32.GetControlText(_editorHwnd));
+
+            var matches = new List<int>();
+            int pos = 0;
+            while ((pos = hay.IndexOf(needle, pos, StringComparison.OrdinalIgnoreCase)) >= 0)
+            {
+                matches.Add(pos);
+                pos += needle.Length;
+            }
+            if (matches.Count == 0)
+            {
+                _findMatchStatus = "0 matches";
+                InvalidateHeader();
+                return;
+            }
+
+            FreezeEditor(true);
+            try
+            {
+                for (int i = matches.Count - 1; i >= 0; i--)
+                {
+                    var r = new Win32.CHARRANGE { cpMin = matches[i], cpMax = matches[i] + needle.Length };
+                    Win32.SendMessageW(_editorHwnd, Win32.EM_EXSETSEL, IntPtr.Zero, ref r);
+                    Win32.SendMessageW(_editorHwnd, Win32.EM_REPLACESEL, (IntPtr)1, repl);
+                }
+            }
+            finally
+            {
+                FreezeEditor(false);
+            }
+
+            _findMatchStatus = "Replaced " + matches.Count.ToString(CultureInfo.InvariantCulture);
+            InvalidateHeader();
+        }
+
+        private void FreezeEditor(bool freeze)
+        {
+            if (_tomDoc != null)
+            {
+                try
+                {
+                    _tomDoc.GetType().InvokeMember(freeze ? "Freeze" : "Unfreeze",
+                        System.Reflection.BindingFlags.InvokeMethod, null, _tomDoc, null);
+                    return;
+                }
+                catch { }
+            }
+            Win32.SendMessageW(_editorHwnd, Win32.WM_SETREDRAW, (IntPtr)(freeze ? 0 : 1), IntPtr.Zero);
+            if (!freeze) Win32.InvalidateRect(_editorHwnd, IntPtr.Zero, false);
+        }
+
+        private void SuspendEditorUndo(bool suspend)
+        {
+            if (_tomDoc == null) return;
+            try
+            {
+                int arg = suspend ? -9999995 : -9999994; // tomSuspend : tomResume
+                _tomDoc.GetType().InvokeMember("Undo",
+                    System.Reflection.BindingFlags.InvokeMethod, null, _tomDoc, new object[] { arg });
+            }
+            catch { }
+        }
+
+        private void ApplyMarkdownStyling()
+        {
+            if (_editorHwnd == IntPtr.Zero) return;
+            string text = NormalizeNewlines(Win32.GetControlText(_editorHwnd));
+            if (text.Length == 0) return;
+
+            int firstLine = (int)Win32.SendMessageW(_editorHwnd, Win32.EM_GETFIRSTVISIBLELINE, IntPtr.Zero, IntPtr.Zero);
+            int startLine = Math.Max(0, firstLine - 4);
+            int endLine = firstLine + 70;
+
+            int rangeStart = 0;
+            int line = 0;
+            int idx = 0;
+            while (idx < text.Length && line < startLine)
+            {
+                if (text[idx] == '\n') line++;
+                idx++;
+            }
+            rangeStart = idx;
+
+            while (idx < text.Length && line < endLine)
+            {
+                if (text[idx] == '\n') line++;
+                idx++;
+            }
+            int rangeEnd = idx;
+            if (rangeEnd <= rangeStart) return;
+
+            bool wasSuppress = _suppressEditorChange;
+            bool wasModified = Win32.SendMessageW(_editorHwnd, Win32.EM_GETMODIFY, IntPtr.Zero, IntPtr.Zero) != IntPtr.Zero;
+            var savedSel = new Win32.CHARRANGE();
+            Win32.SendMessageW(_editorHwnd, Win32.EM_EXGETSEL, IntPtr.Zero, ref savedSel);
+
+            _suppressEditorChange = true;
+            SuspendEditorUndo(true);
+            FreezeEditor(true);
+            Win32.SendMessageW(_editorHwnd, Win32.EM_HIDESELECTION, (IntPtr)1, IntPtr.Zero);
+
+            try
+            {
+                // Reset visible slice to base text color and normal weight
+                SetRangeFormat(rangeStart, rangeEnd, _theme.TextPrimary, 0, Win32.CFM_COLOR | Win32.CFM_BOLD | Win32.CFM_STRIKEOUT);
+
+                int pos = rangeStart;
+                while (pos < rangeEnd)
+                {
+                    int lineEnd = text.IndexOf('\n', pos);
+                    if (lineEnd < 0 || lineEnd > rangeEnd) lineEnd = rangeEnd;
+                    int lineLen = lineEnd - pos;
+
+                    if (lineLen > 0)
+                    {
+                        // Headings: # Heading
+                        int h = 0;
+                        while (h < lineLen && h < 6 && text[pos + h] == '#') h++;
+                        if (h > 0 && h < lineLen && text[pos + h] == ' ')
+                        {
+                            SetRangeFormat(pos, lineEnd, _theme.SyntaxHeading, Win32.CFE_BOLD, Win32.CFM_COLOR | Win32.CFM_BOLD);
+                        }
+                        else if (text[pos] == '>')
+                        {
+                            SetRangeFormat(pos, lineEnd, _theme.SyntaxQuote, 0, Win32.CFM_COLOR);
+                        }
+                        else
+                        {
+                            // Checklist: optional spaces + - [x] or - [ ]
+                            int ws = 0;
+                            while (ws < lineLen && (text[pos + ws] == ' ' || text[pos + ws] == '\t')) ws++;
+                            if (ws + 5 <= lineLen &&
+                                (text[pos + ws] == '-' || text[pos + ws] == '*') &&
+                                text[pos + ws + 1] == ' ' && text[pos + ws + 2] == '[' && text[pos + ws + 4] == ']')
+                            {
+                                char chk = text[pos + ws + 3];
+                                if (chk == 'x' || chk == 'X')
+                                {
+                                    SetRangeFormat(pos + ws, lineEnd, _theme.SyntaxDone, Win32.CFE_STRIKEOUT, Win32.CFM_COLOR | Win32.CFM_STRIKEOUT);
+                                }
+                                else if (chk == ' ')
+                                {
+                                    SetRangeFormat(pos + ws + 2, pos + ws + 5, _theme.Accent, Win32.CFE_BOLD, Win32.CFM_COLOR | Win32.CFM_BOLD);
+                                }
+                            }
+                        }
+
+                        // Inline `code` spans and #tags on this line
+                        for (int k = pos; k < lineEnd; k++)
+                        {
+                            if (text[k] == '`')
+                            {
+                                int close = text.IndexOf('`', k + 1, lineEnd - (k + 1));
+                                if (close > k)
+                                {
+                                    SetRangeFormat(k, close + 1, _theme.SyntaxCode, 0, Win32.CFM_COLOR);
+                                    k = close;
+                                }
+                            }
+                            else if (text[k] == '#' && (k == pos || char.IsWhiteSpace(text[k - 1])) && k + 1 < lineEnd)
+                            {
+                                int tEnd = k + 1;
+                                bool hasLetter = false;
+                                while (tEnd < lineEnd && tEnd - (k + 1) < 32)
+                                {
+                                    char tc = text[tEnd];
+                                    if ((tc >= 'a' && tc <= 'z') || (tc >= 'A' && tc <= 'Z')) { hasLetter = true; tEnd++; }
+                                    else if ((tc >= '0' && tc <= '9') || tc == '_' || tc == '-') { tEnd++; }
+                                    else break;
+                                }
+                                if (hasLetter && tEnd > k + 1)
+                                {
+                                    SetRangeFormat(k, tEnd, _theme.SyntaxTag, 0, Win32.CFM_COLOR);
+                                    k = tEnd - 1;
+                                }
+                            }
+                        }
+                    }
+
+                    pos = lineEnd + 1;
+                }
+            }
+            finally
+            {
+                Win32.SendMessageW(_editorHwnd, Win32.EM_EXSETSEL, IntPtr.Zero, ref savedSel);
+                Win32.SendMessageW(_editorHwnd, Win32.EM_HIDESELECTION, IntPtr.Zero, IntPtr.Zero);
+                if (!wasModified)
+                    Win32.SendMessageW(_editorHwnd, Win32.EM_SETMODIFY, IntPtr.Zero, IntPtr.Zero);
+                FreezeEditor(false);
+                SuspendEditorUndo(false);
+                _suppressEditorChange = wasSuppress;
+            }
+        }
+
+        private void SetRangeFormat(int cpMin, int cpMax, uint color, uint effects, uint mask)
+        {
+            var cr = new Win32.CHARRANGE { cpMin = cpMin, cpMax = cpMax };
+            Win32.SendMessageW(_editorHwnd, Win32.EM_EXSETSEL, IntPtr.Zero, ref cr);
+            var cf = new Win32.CHARFORMAT2W
+            {
+                cbSize = (uint)Marshal.SizeOf(typeof(Win32.CHARFORMAT2W)),
+                dwMask = mask,
+                dwEffects = effects,
+                crTextColor = color
+            };
+            Win32.SendMessageW(_editorHwnd, Win32.EM_SETCHARFORMAT, (IntPtr)Win32.SCF_SELECTION, ref cf);
+        }
+
         private void ToggleMonoFont()
         {
             _settings.MonoFont = !_settings.MonoFont;
@@ -1209,18 +1845,18 @@ namespace FlashNote
             OnSearchChanged();
         }
 
-        private void DeletePreviousWordInSearch()
+        private void DeletePreviousWordInEdit(IntPtr editHwnd)
         {
-            string text = Win32.GetControlText(_searchHwnd);
+            string text = Win32.GetControlText(editHwnd);
             if (text.Length == 0) return;
-            IntPtr sel = Win32.SendMessageW(_searchHwnd, Win32.EM_GETSEL, IntPtr.Zero, IntPtr.Zero);
+            IntPtr sel = Win32.SendMessageW(editHwnd, Win32.EM_GETSEL, IntPtr.Zero, IntPtr.Zero);
             int start = Win32.LowWord(sel);
             int end = Win32.HighWord(sel);
             if (end > start)
             {
                 string next = text.Remove(start, end - start);
-                Win32.SetWindowTextW(_searchHwnd, next);
-                Win32.SendMessageW(_searchHwnd, Win32.EM_SETSEL, (IntPtr)start, (IntPtr)start);
+                Win32.SetWindowTextW(editHwnd, next);
+                Win32.SendMessageW(editHwnd, Win32.EM_SETSEL, (IntPtr)start, (IntPtr)start);
                 return;
             }
             if (start <= 0) return;
@@ -1228,8 +1864,8 @@ namespace FlashNote
             while (cut > 0 && char.IsWhiteSpace(text[cut - 1])) cut--;
             while (cut > 0 && !char.IsWhiteSpace(text[cut - 1])) cut--;
             string updated = text.Remove(cut, start - cut);
-            Win32.SetWindowTextW(_searchHwnd, updated);
-            Win32.SendMessageW(_searchHwnd, Win32.EM_SETSEL, (IntPtr)cut, (IntPtr)cut);
+            Win32.SetWindowTextW(editHwnd, updated);
+            Win32.SendMessageW(editHwnd, Win32.EM_SETSEL, (IntPtr)cut, (IntPtr)cut);
         }
 
         private void WakeWindow(bool createNew)
@@ -1348,6 +1984,12 @@ namespace FlashNote
             Win32.ClientToScreen(_hwnd, ref pt);
 
             IntPtr hMenu = Win32.CreatePopupMenu();
+            Win32.AppendMenuW(hMenu, Win32.MF_STRING, (UIntPtr)CmdMoreDailyNote, "Today's Daily Note (Ctrl+Shift+D)");
+            Win32.AppendMenuW(hMenu, Win32.MF_STRING, (UIntPtr)CmdMoreFindReplace, "Find & Replace in Note (Ctrl+H)");
+            Win32.AppendMenuW(hMenu, Win32.MF_STRING, (UIntPtr)CmdMoreToggleCheck, "Toggle Checklist Item (Ctrl+Enter)");
+            Win32.AppendMenuW(hMenu, Win32.MF_STRING | (_settings.AlwaysOnTop ? Win32.MF_CHECKED : 0),
+                (UIntPtr)CmdMoreAlwaysOnTop, "Always on Top (Ctrl+Shift+A)");
+            Win32.AppendMenuW(hMenu, Win32.MF_SEPARATOR, UIntPtr.Zero, null);
             Win32.AppendMenuW(hMenu, Win32.MF_STRING | (_settings.MonoFont ? Win32.MF_CHECKED : 0),
                 (UIntPtr)CmdMoreMono, "Monospace Font (Ctrl+M)");
             Win32.AppendMenuW(hMenu, Win32.MF_STRING, (UIntPtr)CmdMoreZoomIn, "Increase Font Size (Ctrl++)");
@@ -1373,6 +2015,10 @@ namespace FlashNote
 
             switch (cmd)
             {
+                case CmdMoreDailyNote: OpenDailyNote(); break;
+                case CmdMoreFindReplace: OpenFindReplaceBar(true); break;
+                case CmdMoreToggleCheck: ToggleChecklistCurrentLine(); break;
+                case CmdMoreAlwaysOnTop: ToggleAlwaysOnTop(); break;
                 case CmdMoreMono: ToggleMonoFont(); break;
                 case CmdMoreZoomIn: AdjustFontSize(1); break;
                 case CmdMoreZoomOut: AdjustFontSize(-1); break;
@@ -1555,9 +2201,11 @@ namespace FlashNote
                 case ButtonId.NewNote: StartNewDraftNote(true); break;
                 case ButtonId.Pin: TogglePinActive(); break;
                 case ButtonId.TrashOrRestore: ToggleTrashActive(); break;
-                case ButtonId.FilterAll: SetFilter(ViewFilter.All); break;
+                case ButtonId.FilterAll: _activeTagFilter = null; SetFilter(ViewFilter.All); break;
                 case ButtonId.FilterPinned: SetFilter(ViewFilter.Pinned); break;
                 case ButtonId.FilterTrash: SetFilter(ViewFilter.Trash); break;
+                case ButtonId.FilterTag: ShowTagFilterMenu(); break;
+                case ButtonId.AlwaysOnTop: ToggleAlwaysOnTop(); break;
                 case ButtonId.Zen: ToggleZenMode(); break;
                 case ButtonId.Tray: ToggleTrayMode(); break;
                 case ButtonId.Theme: ToggleTheme(); break;
@@ -1566,6 +2214,10 @@ namespace FlashNote
                     ClearSearch();
                     Win32.SetFocus(_searchHwnd);
                     break;
+                case ButtonId.FindNext: FindInEditor(false); break;
+                case ButtonId.FindReplaceOne: ReplaceCurrentInEditor(); break;
+                case ButtonId.FindReplaceAll: ReplaceAllInEditor(); break;
+                case ButtonId.FindClose: CloseFindReplaceBar(); break;
             }
         }
 
@@ -1720,7 +2372,21 @@ namespace FlashNote
                 Win32.RoundRect(mem, _searchBoxRect.Left, _searchBoxRect.Top, _searchBoxRect.Right, _searchBoxRect.Bottom,
                     Win32.Scale(6, _theme.Dpi), Win32.Scale(6, _theme.Dpi));
 
-                // Header buttons
+                // Optional Find & Replace bar background & inputs
+                if (_findBarVisible)
+                {
+                    Win32.FillRect(mem, ref _findBarRect, _theme.BrushHeaderBg);
+                    var findTopSep = new Win32.RECT { Left = _findBarRect.Left, Top = _findBarRect.Top, Right = _findBarRect.Right, Bottom = _findBarRect.Top + 1 };
+                    Win32.FillRect(mem, ref findTopSep, _theme.BrushBorder);
+                    Win32.SelectObject(mem, _theme.BrushSearchBg);
+                    Win32.SelectObject(mem, _theme.PenBorder);
+                    Win32.RoundRect(mem, _findInputRect.Left, _findInputRect.Top, _findInputRect.Right, _findInputRect.Bottom,
+                        Win32.Scale(5, _theme.Dpi), Win32.Scale(5, _theme.Dpi));
+                    Win32.RoundRect(mem, _replaceInputRect.Left, _replaceInputRect.Top, _replaceInputRect.Right, _replaceInputRect.Bottom,
+                        Win32.Scale(5, _theme.Dpi), Win32.Scale(5, _theme.Dpi));
+                }
+
+                // Header buttons & Find/Replace buttons
                 Win32.SetBkMode(mem, Win32.TRANSPARENT);
                 Win32.SelectObject(mem, _theme.FontUiBold);
                 for (int i = 0; i < _buttons.Count; i++)
@@ -1766,6 +2432,28 @@ namespace FlashNote
                         Bottom = _headerH - Win32.Scale(11, _theme.Dpi)
                     };
                     Win32.FillRect(mem, ref divRc, _theme.BrushBorder);
+                }
+
+                if (_findBarVisible && !string.IsNullOrEmpty(_findMatchStatus))
+                {
+                    UiButton allBtn, closeBtn;
+                    if (TryGetButton(ButtonId.FindReplaceAll, out allBtn) && TryGetButton(ButtonId.FindClose, out closeBtn))
+                    {
+                        var stRc = new Win32.RECT
+                        {
+                            Left = allBtn.Rect.Right + Win32.Scale(8, _theme.Dpi),
+                            Top = _findBarRect.Top,
+                            Right = closeBtn.Rect.Left - Win32.Scale(6, _theme.Dpi),
+                            Bottom = _findBarRect.Bottom
+                        };
+                        if (stRc.Right > stRc.Left + 20)
+                        {
+                            Win32.SelectObject(mem, _theme.FontSmall);
+                            Win32.SetTextColor(mem, _theme.TextMuted);
+                            Win32.DrawTextW(mem, _findMatchStatus, -1, ref stRc,
+                                Win32.DT_RIGHT | Win32.DT_VCENTER | Win32.DT_SINGLELINE | Win32.DT_END_ELLIPSIS | Win32.DT_NOPREFIX);
+                        }
+                    }
                 }
 
                 // Vertical splitter line
