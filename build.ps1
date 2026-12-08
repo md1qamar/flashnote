@@ -30,6 +30,7 @@ $sources = @(
     (Join-Path $root "src\NoteStore.cs"),
     (Join-Path $root "src\Theme.cs"),
     (Join-Path $root "src\VirtualNoteList.cs"),
+    (Join-Path $root "src\StickyWindow.cs"),
     (Join-Path $root "src\MainWindow.cs"),
     (Join-Path $root "src\Program.cs")
 )

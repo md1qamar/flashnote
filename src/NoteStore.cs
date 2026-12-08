@@ -25,6 +25,7 @@ namespace FlashNote
         private readonly string _indexPath;
         private readonly string _walPath;
         private readonly string _settingsPath;
+        private readonly string _stickyPath;
 
         private readonly Dictionary<ulong, NoteMeta> _notesById = new Dictionary<ulong, NoteMeta>();
         private readonly List<NoteMeta> _allNotes = new List<NoteMeta>();
@@ -58,6 +59,7 @@ namespace FlashNote
             _indexPath = Path.Combine(_dataDir, "index.bin");
             _walPath = Path.Combine(_dataDir, "index.wal");
             _settingsPath = Path.Combine(_dataDir, "settings.ini");
+            _stickyPath = Path.Combine(_dataDir, "sticky.ini");
 
             Directory.CreateDirectory(_dataDir);
             Directory.CreateDirectory(_notesDir);
@@ -192,6 +194,78 @@ namespace FlashNote
             catch
             {
                 // Non-fatal
+            }
+        }
+
+        public List<StickyNoteState> LoadStickyStates()
+        {
+            var list = new List<StickyNoteState>();
+            if (!File.Exists(_stickyPath)) return list;
+            try
+            {
+                string[] lines = File.ReadAllLines(_stickyPath, Utf8NoBom);
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    string line = lines[i].Trim();
+                    if (line.Length == 0) continue;
+                    string[] p = line.Split(',');
+                    if (p.Length < 7) continue;
+                    ulong id;
+                    int x, y, w, h, top, acc;
+                    if (ulong.TryParse(p[0], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out id) &&
+                        int.TryParse(p[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out x) &&
+                        int.TryParse(p[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out y) &&
+                        int.TryParse(p[3], NumberStyles.Integer, CultureInfo.InvariantCulture, out w) &&
+                        int.TryParse(p[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out h) &&
+                        int.TryParse(p[5], NumberStyles.Integer, CultureInfo.InvariantCulture, out top) &&
+                        int.TryParse(p[6], NumberStyles.Integer, CultureInfo.InvariantCulture, out acc))
+                    {
+                        list.Add(new StickyNoteState
+                        {
+                            NoteId = id,
+                            X = x,
+                            Y = y,
+                            Width = Math.Max(180, w),
+                            Height = Math.Max(130, h),
+                            TopMost = top == 1,
+                            AccentIndex = Math.Max(0, acc % 5)
+                        });
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return list;
+        }
+
+        public void SaveStickyStates(IList<StickyNoteState> states)
+        {
+            try
+            {
+                if (states == null || states.Count == 0)
+                {
+                    if (File.Exists(_stickyPath)) File.Delete(_stickyPath);
+                    return;
+                }
+                var sb = new StringBuilder(states.Count * 40);
+                for (int i = 0; i < states.Count; i++)
+                {
+                    StickyNoteState st = states[i];
+                    sb.Append(st.NoteId.ToString("x16", CultureInfo.InvariantCulture)).Append(',')
+                      .Append(st.X.ToString(CultureInfo.InvariantCulture)).Append(',')
+                      .Append(st.Y.ToString(CultureInfo.InvariantCulture)).Append(',')
+                      .Append(st.Width.ToString(CultureInfo.InvariantCulture)).Append(',')
+                      .Append(st.Height.ToString(CultureInfo.InvariantCulture)).Append(',')
+                      .Append(st.TopMost ? "1" : "0").Append(',')
+                      .Append(st.AccentIndex.ToString(CultureInfo.InvariantCulture)).Append('\n');
+                }
+                string tmp = _stickyPath + ".tmp";
+                File.WriteAllText(tmp, sb.ToString(), Utf8NoBom);
+                ReplaceFile(tmp, _stickyPath);
+            }
+            catch
+            {
             }
         }
 

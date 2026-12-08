@@ -32,6 +32,18 @@ namespace FlashNote
         public const uint WM_NOTIFY = 0x004E;
         public const uint WM_CONTEXTMENU = 0x007B;
         public const uint WM_NCDESTROY = 0x0082;
+        public const uint WM_NCHITTEST = 0x0084;
+
+        public const int HTCLIENT = 1;
+        public const int HTCAPTION = 2;
+        public const int HTLEFT = 10;
+        public const int HTRIGHT = 11;
+        public const int HTTOP = 12;
+        public const int HTTOPLEFT = 13;
+        public const int HTTOPRIGHT = 14;
+        public const int HTBOTTOM = 15;
+        public const int HTBOTTOMLEFT = 16;
+        public const int HTBOTTOMRIGHT = 17;
         public const uint WM_KEYDOWN = 0x0100;
         public const uint WM_KEYUP = 0x0101;
         public const uint WM_CHAR = 0x0102;

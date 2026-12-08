@@ -29,6 +29,7 @@ namespace FlashNote
         private const int CmdCtxExport = 2003;
         private const int CmdCtxTrashOrRestore = 2004;
         private const int CmdCtxPurge = 2005;
+        private const int CmdCtxPopOut = 2006;
 
         private const int CmdMoreMono = 3001;
         private const int CmdMoreZoomIn = 3002;
@@ -46,6 +47,7 @@ namespace FlashNote
         private const int CmdMoreDailyNote = 3014;
         private const int CmdMoreFindReplace = 3015;
         private const int CmdMoreToggleCheck = 3016;
+        private const int CmdMorePopOut = 3017;
 
         private const int CmdTrayOpen = 4001;
         private const int CmdTrayNew = 4002;
@@ -58,6 +60,7 @@ namespace FlashNote
             NewNote,
             Pin,
             TrashOrRestore,
+            PopOut,
             FilterAll,
             FilterPinned,
             FilterTrash,
@@ -116,6 +119,7 @@ namespace FlashNote
         private bool _findBarVisible;
         private string _findMatchStatus = string.Empty;
         private string _activeTagFilter;
+        private readonly List<StickyWindow> _stickyWindows = new List<StickyWindow>();
 
         private readonly List<UiButton> _buttons = new List<UiButton>(12);
         private int _headerDividerX = -1;
@@ -262,6 +266,7 @@ namespace FlashNote
                 InvalidateStatus();
             }
 
+            RestoreStickyNotes();
             return true;
         }
 
@@ -270,6 +275,9 @@ namespace FlashNote
             Win32.MSG msg;
             while (Win32.GetMessageW(out msg, IntPtr.Zero, 0, 0))
             {
+                if (StickyWindow.TryPreTranslateAny(ref msg))
+                    continue;
+
                 if (PreTranslateMessage(ref msg))
                     continue;
 
@@ -300,6 +308,7 @@ namespace FlashNote
                     if (vk == 'D' && !shift) { ToggleTrashActive(); return true; }
                     if (vk == 'D' && shift) { OpenDailyNote(); return true; }
                     if (vk == 'A' && shift) { ToggleAlwaysOnTop(); return true; }
+                    if (vk == 'O' && shift) { PopOutCurrentNote(); return true; }
                     if (vk == 'Q' && !shift) { QuitCompletely(); return true; }
                     if (vk == 'T' && shift) { ToggleTheme(); return true; }
                     if (vk == 0xBB /* VK_OEM_PLUS */) { AdjustFontSize(1); return true; }
@@ -663,7 +672,7 @@ namespace FlashNote
             int btnH = Win32.Scale(26, dpi);
             int top = (_headerH - btnH) / 2;
             int bottom = top + btnH;
-            int gap = Win32.Scale(6, dpi);
+            int gap = Win32.Scale(5, dpi);
 
             int leftStart = _settings.ZenMode
                 ? _searchBoxRect.Right + Win32.Scale(12, dpi)
@@ -708,6 +717,7 @@ namespace FlashNote
             AddButtonIfFits(ref x, rightCursor, top, bottom, gap, dpi, ButtonId.NewNote, "+ New", false, false, true);
             AddButtonIfFits(ref x, rightCursor, top, bottom, gap, dpi, ButtonId.Pin, isPinned ? "\u2605 Pinned" : "\u2606 Pin", isPinned, false, _activeNoteId != 0 && !inTrash);
             AddButtonIfFits(ref x, rightCursor, top, bottom, gap, dpi, ButtonId.TrashOrRestore, inTrash ? "Restore" : "Delete", false, !inTrash, _activeNoteId != 0);
+            AddButtonIfFits(ref x, rightCursor, top, bottom, gap, dpi, ButtonId.PopOut, "Sticky", false, false, !inTrash);
 
             _headerDividerX = x + Win32.Scale(2, dpi);
             x += Win32.Scale(10, dpi);
@@ -921,14 +931,18 @@ namespace FlashNote
                     break;
 
                 case Win32.WM_CLOSE:
-                    if (_settings.TrayMode && !_forceQuit)
+                    if (!_forceQuit && (_settings.TrayMode || _stickyWindows.Count > 0))
                     {
+                        SaveWindowPlacement();
                         FlushPendingSave();
+                        SaveAllStickyStates();
                         HideToTray();
                         return IntPtr.Zero;
                     }
                     SaveWindowPlacement();
                     FlushPendingSave();
+                    SaveAllStickyStates();
+                    CloseAllStickyWindows();
                     Win32.DestroyWindow(_hwnd);
                     return IntPtr.Zero;
 
@@ -1145,6 +1159,7 @@ namespace FlashNote
             Win32.SendMessageW(_editorHwnd, Win32.EM_SETMODIFY, IntPtr.Zero, IntPtr.Zero);
             _statusMessage = "Saved";
 
+            SyncStickyForNote(_activeNoteId);
             RefreshVisibleNotes(true);
             RebuildHeaderButtons(_theme.Dpi);
             InvalidateHeader();
@@ -1259,6 +1274,7 @@ namespace FlashNote
             bool restore = (_filter == ViewFilter.Trash);
             _store.SetTrashed(_activeNoteId, !restore);
             ulong movedId = _activeNoteId;
+            if (!restore) CloseStickyForNote(movedId);
 
             RefreshVisibleNotes(true);
             if (_visibleNotes.Count > 0)
@@ -1289,6 +1305,7 @@ namespace FlashNote
             if (res != Win32.IDYES) return;
 
             int oldIdx = _list.GetIndexById(id);
+            CloseStickyForNote(id);
             _store.PurgeNote(id);
             if (_activeNoteId == id) _activeNoteId = 0;
 
@@ -1354,6 +1371,8 @@ namespace FlashNote
             _settings.DarkMode = !_settings.DarkMode;
             _theme.Apply(_settings.DarkMode, _theme.Dpi);
             ApplyThemeToControls();
+            for (int i = 0; i < _stickyWindows.Count; i++)
+                _stickyWindows[i].ApplyTheme();
             RebuildHeaderButtons(_theme.Dpi);
             InvalidateHeader();
             InvalidateStatus();
@@ -1881,7 +1900,7 @@ namespace FlashNote
 
         private void HideToTray()
         {
-            if (!_trayIconAdded) UpdateTrayIcon(true);
+            if (_settings.TrayMode && !_trayIconAdded) UpdateTrayIcon(true);
             Win32.ShowWindow(_hwnd, Win32.SW_HIDE);
         }
 
@@ -1889,6 +1908,149 @@ namespace FlashNote
         {
             _forceQuit = true;
             Win32.PostMessageW(_hwnd, Win32.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+        }
+
+        private void PopOutCurrentNote()
+        {
+            if (_filter == ViewFilter.Trash) return;
+            FlushPendingSave();
+            if (_activeNoteId == 0)
+            {
+                NoteMeta created = _store.CreateNote(string.Empty, false);
+                _activeNoteId = created.Id;
+                _isDraftNew = false;
+                _settings.LastNoteId = created.Id;
+                RefreshVisibleNotes(true);
+            }
+            PopOutStickyNote(_activeNoteId);
+        }
+
+        private void PopOutStickyNote(ulong noteId)
+        {
+            if (noteId == 0) return;
+            NoteMeta meta = _store.GetMeta(noteId);
+            if (meta == null || meta.IsTrashed) return;
+
+            for (int i = 0; i < _stickyWindows.Count; i++)
+            {
+                if (_stickyWindows[i].NoteId == noteId)
+                {
+                    _stickyWindows[i].Wake();
+                    return;
+                }
+            }
+
+            Win32.RECT wr;
+            Win32.GetWindowRect(_hwnd, out wr);
+            int offset = (_stickyWindows.Count % 6) * 26;
+            int sx = wr.Right + 16 + offset;
+            int sy = wr.Top + 32 + offset;
+            int sw = Win32.GetSystemMetrics(0); // SM_CXSCREEN
+            int sh = Win32.GetSystemMetrics(1); // SM_CYSCREEN
+            if (sx + 300 > sw) sx = Math.Max(40, wr.Left + 40 + offset);
+            if (sy + 260 > sh) sy = Math.Max(40, 60 + offset);
+
+            var st = new StickyNoteState
+            {
+                NoteId = noteId,
+                X = sx,
+                Y = sy,
+                Width = Win32.Scale(290, _theme.Dpi),
+                Height = Win32.Scale(260, _theme.Dpi),
+                TopMost = true,
+                AccentIndex = _stickyWindows.Count % 5
+            };
+            SpawnStickyWindow(st);
+            SaveAllStickyStates();
+            _statusMessage = "Popped out sticky note";
+            InvalidateStatus();
+        }
+
+        private void RestoreStickyNotes()
+        {
+            List<StickyNoteState> saved = _store.LoadStickyStates();
+            for (int i = 0; i < saved.Count; i++)
+            {
+                NoteMeta m = _store.GetMeta(saved[i].NoteId);
+                if (m != null && !m.IsTrashed)
+                    SpawnStickyWindow(saved[i]);
+            }
+        }
+
+        private void SpawnStickyWindow(StickyNoteState st)
+        {
+            var sticky = new StickyWindow(
+                _store,
+                _settings,
+                st,
+                OnStickyNoteSaved,
+                OnStickyOpenMain,
+                OnStickyClosed,
+                SaveAllStickyStates);
+            if (sticky.Create())
+                _stickyWindows.Add(sticky);
+        }
+
+        private void OnStickyNoteSaved(ulong id)
+        {
+            RefreshVisibleNotes(true);
+            if (_activeNoteId == id && !_dirty)
+            {
+                string body = _store.LoadBody(id);
+                string cur = NormalizeNewlines(Win32.GetControlText(_editorHwnd));
+                if (!string.Equals(cur, body, StringComparison.Ordinal))
+                    SetEditorText(body);
+            }
+            InvalidateStatus();
+        }
+
+        private void OnStickyOpenMain(ulong id)
+        {
+            WakeWindow(false);
+            SelectNote(id, true);
+        }
+
+        private void OnStickyClosed(StickyWindow sw)
+        {
+            _stickyWindows.Remove(sw);
+            SaveAllStickyStates();
+            if (_stickyWindows.Count == 0 && _hwnd != IntPtr.Zero && !Win32.IsWindowVisible(_hwnd) && !_settings.TrayMode)
+            {
+                QuitCompletely();
+            }
+        }
+
+        private void SyncStickyForNote(ulong id)
+        {
+            for (int i = 0; i < _stickyWindows.Count; i++)
+            {
+                if (_stickyWindows[i].NoteId == id)
+                    _stickyWindows[i].ReloadFromStore();
+            }
+        }
+
+        private void CloseStickyForNote(ulong id)
+        {
+            for (int i = _stickyWindows.Count - 1; i >= 0; i--)
+            {
+                if (_stickyWindows[i].NoteId == id)
+                    _stickyWindows[i].CloseQuietly();
+            }
+        }
+
+        private void SaveAllStickyStates()
+        {
+            var states = new List<StickyNoteState>(_stickyWindows.Count);
+            for (int i = 0; i < _stickyWindows.Count; i++)
+                states.Add(_stickyWindows[i].State);
+            _store.SaveStickyStates(states);
+        }
+
+        private void CloseAllStickyWindows()
+        {
+            var copy = new List<StickyWindow>(_stickyWindows);
+            for (int i = 0; i < copy.Count; i++)
+                copy[i].CloseQuietly();
         }
 
         private void UpdateTrayIcon(bool show)
@@ -1954,6 +2116,7 @@ namespace FlashNote
             if (!m.IsTrashed)
             {
                 Win32.AppendMenuW(hMenu, Win32.MF_STRING, (UIntPtr)CmdCtxPin, m.IsPinned ? "Unpin Note" : "Pin to Top");
+                Win32.AppendMenuW(hMenu, Win32.MF_STRING, (UIntPtr)CmdCtxPopOut, "Pop Out Sticky Note (Ctrl+Shift+O)");
                 Win32.AppendMenuW(hMenu, Win32.MF_STRING, (UIntPtr)CmdCtxDuplicate, "Duplicate Note");
                 Win32.AppendMenuW(hMenu, Win32.MF_STRING, (UIntPtr)CmdCtxExport, "Export to .md / .txt...");
                 Win32.AppendMenuW(hMenu, Win32.MF_SEPARATOR, UIntPtr.Zero, null);
@@ -1969,6 +2132,7 @@ namespace FlashNote
             Win32.DestroyMenu(hMenu);
 
             if (cmd == CmdCtxPin) TogglePinActive();
+            else if (cmd == CmdCtxPopOut) PopOutStickyNote(id);
             else if (cmd == CmdCtxDuplicate) DuplicateNote(id);
             else if (cmd == CmdCtxExport) ExportNote(id);
             else if (cmd == CmdCtxTrashOrRestore) ToggleTrashActive();
@@ -1984,6 +2148,7 @@ namespace FlashNote
             Win32.ClientToScreen(_hwnd, ref pt);
 
             IntPtr hMenu = Win32.CreatePopupMenu();
+            Win32.AppendMenuW(hMenu, Win32.MF_STRING, (UIntPtr)CmdMorePopOut, "Pop Out Sticky Note (Ctrl+Shift+O)");
             Win32.AppendMenuW(hMenu, Win32.MF_STRING, (UIntPtr)CmdMoreDailyNote, "Today's Daily Note (Ctrl+Shift+D)");
             Win32.AppendMenuW(hMenu, Win32.MF_STRING, (UIntPtr)CmdMoreFindReplace, "Find & Replace in Note (Ctrl+H)");
             Win32.AppendMenuW(hMenu, Win32.MF_STRING, (UIntPtr)CmdMoreToggleCheck, "Toggle Checklist Item (Ctrl+Enter)");
@@ -2015,6 +2180,7 @@ namespace FlashNote
 
             switch (cmd)
             {
+                case CmdMorePopOut: PopOutCurrentNote(); break;
                 case CmdMoreDailyNote: OpenDailyNote(); break;
                 case CmdMoreFindReplace: OpenFindReplaceBar(true); break;
                 case CmdMoreToggleCheck: ToggleChecklistCurrentLine(); break;
@@ -2201,6 +2367,7 @@ namespace FlashNote
                 case ButtonId.NewNote: StartNewDraftNote(true); break;
                 case ButtonId.Pin: TogglePinActive(); break;
                 case ButtonId.TrashOrRestore: ToggleTrashActive(); break;
+                case ButtonId.PopOut: PopOutCurrentNote(); break;
                 case ButtonId.FilterAll: _activeTagFilter = null; SetFilter(ViewFilter.All); break;
                 case ButtonId.FilterPinned: SetFilter(ViewFilter.Pinned); break;
                 case ButtonId.FilterTrash: SetFilter(ViewFilter.Trash); break;
@@ -2530,10 +2697,15 @@ namespace FlashNote
             return x >= r.Left && x < r.Right && y >= r.Top && y < r.Bottom;
         }
 
-        private static string NormalizeNewlines(string text)
+        public static string NormalizeNewlinesStatic(string text)
         {
             if (string.IsNullOrEmpty(text)) return string.Empty;
             return text.Replace("\r\n", "\n").Replace('\r', '\n');
+        }
+
+        private static string NormalizeNewlines(string text)
+        {
+            return NormalizeNewlinesStatic(text);
         }
 
         private static string MakeSafeFileName(string name)

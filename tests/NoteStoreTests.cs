@@ -195,6 +195,16 @@ internal static class NoteStoreTests
             NoteMeta d1 = store.OpenOrCreateDailyNote(day, out created1);
             NoteMeta d2 = store.OpenOrCreateDailyNote(day, out created2);
             Assert(created1 && !created2 && d1.Id == d2.Id, "Daily note created once and reused on second call");
+
+            var stickies = new List<StickyNoteState>
+            {
+                new StickyNoteState { NoteId = t1.Id, X = 120, Y = 140, Width = 280, Height = 240, TopMost = true, AccentIndex = 2 }
+            };
+            store.SaveStickyStates(stickies);
+            List<StickyNoteState> loadedStickies = store.LoadStickyStates();
+            Assert(loadedStickies.Count == 1 && loadedStickies[0].NoteId == t1.Id && loadedStickies[0].AccentIndex == 2, "Sticky states persisted and restored");
+            store.SaveStickyStates(null);
+            Assert(store.LoadStickyStates().Count == 0, "Clearing sticky states removes sticky.ini");
         }
     }
 

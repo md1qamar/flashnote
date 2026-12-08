@@ -72,4 +72,15 @@ namespace FlashNote
         public int WinH = 660;
         public bool Maximized = false;
     }
+
+    public sealed class StickyNoteState
+    {
+        public ulong NoteId;
+        public int X;
+        public int Y;
+        public int Width = 290;
+        public int Height = 260;
+        public bool TopMost = true;
+        public int AccentIndex = 0;
+    }
 }
