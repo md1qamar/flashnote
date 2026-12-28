@@ -166,7 +166,7 @@ internal static class NoteStoreTests
             List<NoteMeta> tier1Miss = store.Query(ViewFilter.All, SortOrder.UpdatedDesc, "SecretToken999");
             Assert(tier1Miss.Count == 0, "Deep token beyond preview is deferred to Tier 2");
 
-            List<NoteMeta> tier2 = store.SearchFullBodies(ViewFilter.All, "SecretToken999", new HashSet<ulong>(), CancellationToken.None);
+            List<NoteMeta> tier2 = store.SearchFullBodies(ViewFilter.All, "SecretToken999", new Dictionary<ulong, bool>(), CancellationToken.None);
             Assert(tier2.Count == 1 && tier2[0].Id == deep.Id, "Tier 2 search finds deep body match");
         }
     }

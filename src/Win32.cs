@@ -138,6 +138,8 @@ namespace FlashNote
         public const uint EM_REDO = 0x0454;
         public const uint EM_GETTEXTRANGE = 0x044B;
         public const uint EM_AUTOURLDETECT = 0x045B;
+        public const uint EM_GETSCROLLPOS = 0x04DD;
+        public const uint EM_SETSCROLLPOS = 0x04DE;
         public const uint EM_SETTEXTMODE = 0x0459;
         public const uint EM_SETEDITSTYLE = 0x04CC;
         public const uint EM_SETZOOM = 0x04E1;
@@ -527,6 +529,9 @@ namespace FlashNote
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         public static extern IntPtr LoadLibraryW(string lpLibFileName);
 
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern uint GetModuleFileNameW(IntPtr hModule, [Out] char[] lpFilename, int nSize);
+
         // User32
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         public static extern ushort RegisterClassExW(ref WNDCLASSEXW lpWndClass);
@@ -635,6 +640,12 @@ namespace FlashNote
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         public static extern IntPtr SendMessageW(IntPtr hWnd, uint msg, IntPtr wParam, ref TEXTRANGEW lParam);
+
+        [DllImport("user32.dll", EntryPoint = "SendMessageW", CharSet = CharSet.Unicode)]
+        public static extern IntPtr SendMessageGetPoint(IntPtr hWnd, uint msg, IntPtr wParam, out POINT lParam);
+
+        [DllImport("user32.dll", EntryPoint = "SendMessageW", CharSet = CharSet.Unicode)]
+        public static extern IntPtr SendMessageSetPoint(IntPtr hWnd, uint msg, IntPtr wParam, ref POINT lParam);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         public static extern IntPtr SendMessageW(IntPtr hWnd, uint msg, IntPtr wParam, ref COPYDATASTRUCT lParam);

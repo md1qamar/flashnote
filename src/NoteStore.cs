@@ -16,6 +16,7 @@ namespace FlashNote
         private const byte OpUpsert = 1;
         private const byte OpPurge = 2;
         private const int WalCompactThreshold = 256;
+        private const int WalExitCompactThreshold = 8;
         private const int BodyCacheCapacity = 32;
 
         private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
@@ -524,7 +525,7 @@ namespace FlashNote
         public List<NoteMeta> SearchFullBodies(
             ViewFilter filter,
             string query,
-            HashSet<ulong> alreadyMatchedIds,
+            Dictionary<ulong, bool> alreadyMatchedIds,
             CancellationToken token,
             string tagFilter = null)
         {
@@ -560,7 +561,7 @@ namespace FlashNote
                 if (hasTag && !NoteHasTag(m, tagFilter))
                     continue;
 
-                if (alreadyMatchedIds != null && alreadyMatchedIds.Contains(m.Id))
+                if (alreadyMatchedIds != null && alreadyMatchedIds.ContainsKey(m.Id))
                     continue;
 
                 string path = GetNoteFilePath(m.Id);
@@ -606,7 +607,7 @@ namespace FlashNote
             if (!Directory.Exists(_notesDir)) return 0;
 
             string[] files = Directory.GetFiles(_notesDir, "*.md");
-            var seenOnDisk = new HashSet<ulong>();
+            var seenOnDisk = new Dictionary<ulong, bool>();
 
             for (int i = 0; i < files.Length; i++)
             {
@@ -615,7 +616,7 @@ namespace FlashNote
                 ulong id;
                 if (stem.Length == 16 && ulong.TryParse(stem, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out id) && id > 0)
                 {
-                    seenOnDisk.Add(id);
+                    seenOnDisk[id] = true;
                     if (id >= _nextId) _nextId = id + 1;
 
                     if (!_notesById.ContainsKey(id))
@@ -647,7 +648,7 @@ namespace FlashNote
                     {
                         string text = File.ReadAllText(file, Utf8NoBom);
                         NoteMeta imported = CreateNote(text);
-                        seenOnDisk.Add(imported.Id);
+                        seenOnDisk[imported.Id] = true;
                         File.Delete(file);
                         changes++;
                     }
@@ -658,7 +659,7 @@ namespace FlashNote
             // Remove index entries whose underlying file vanished externally
             for (int i = _allNotes.Count - 1; i >= 0; i--)
             {
-                if (!seenOnDisk.Contains(_allNotes[i].Id))
+                if (!seenOnDisk.ContainsKey(_allNotes[i].Id))
                 {
                     _notesById.Remove(_allNotes[i].Id);
                     _allNotes.RemoveAt(i);
@@ -767,7 +768,7 @@ namespace FlashNote
         {
             if (string.IsNullOrEmpty(content)) return string.Empty;
             int scanLen = Math.Min(content.Length, 16384);
-            HashSet<string> seen = null;
+            Dictionary<string, bool> seen = null;
             var sb = new StringBuilder(64);
             for (int i = 0; i < scanLen; i++)
             {
@@ -799,9 +800,10 @@ namespace FlashNote
                 if (hasLetter && end > start)
                 {
                     string tag = content.Substring(start, end - start).ToLowerInvariant();
-                    if (seen == null) seen = new HashSet<string>(StringComparer.Ordinal);
-                    if (seen.Add(tag))
+                    if (seen == null) seen = new Dictionary<string, bool>(StringComparer.Ordinal);
+                    if (!seen.ContainsKey(tag))
                     {
+                        seen[tag] = true;
                         if (sb.Length > 0) sb.Append(',');
                         sb.Append(tag);
                         if (seen.Count >= 16) break;
@@ -850,29 +852,35 @@ namespace FlashNote
             _bodyCacheMap[id] = node;
         }
 
+        public void CompactIfWalDirty()
+        {
+            if (_walRecordsSinceCompact >= WalExitCompactThreshold)
+            {
+                CompactIndex();
+            }
+        }
+
         private void LoadIndexFile()
         {
             byte[] data = File.ReadAllBytes(_indexPath);
             if (data.Length < 16) return;
 
-            using (var ms = new MemoryStream(data, false))
-            using (var br = new BinaryReader(ms, Utf8NoBom))
-            {
-                ulong magic = br.ReadUInt64();
-                int version = br.ReadInt32();
-                int count = br.ReadInt32();
-                if (magic != IndexMagic || (version != IndexVersion && version != 1) || count < 0)
-                    return;
+            ulong magic = BitConverter.ToUInt64(data, 0);
+            int version = BitConverter.ToInt32(data, 8);
+            int count = BitConverter.ToInt32(data, 12);
+            if (magic != IndexMagic || (version != IndexVersion && version != 1) || count < 0)
+                return;
 
-                _allNotes.Capacity = Math.Max(_allNotes.Capacity, count);
-                for (int i = 0; i < count; i++)
-                {
-                    if (ms.Position >= ms.Length) break;
-                    NoteMeta meta = ReadMetaRecord(br, version);
-                    _notesById[meta.Id] = meta;
-                    _allNotes.Add(meta);
-                    if (meta.Id >= _nextId) _nextId = meta.Id + 1;
-                }
+            _allNotes.Capacity = Math.Max(_allNotes.Capacity, count);
+            int pos = 16;
+            int end = data.Length;
+            for (int i = 0; i < count && pos < end; i++)
+            {
+                NoteMeta meta = ReadMetaFromBuffer(data, ref pos, end, version);
+                if (meta == null) break;
+                _notesById[meta.Id] = meta;
+                _allNotes.Add(meta);
+                if (meta.Id >= _nextId) _nextId = meta.Id + 1;
             }
         }
 
@@ -894,34 +902,38 @@ namespace FlashNote
                 if (expectedCrc != actualCrc)
                     break;
 
-                using (var ms = new MemoryStream(data, offset, payloadLen, false))
-                using (var br = new BinaryReader(ms, Utf8NoBom))
+                int pos = offset;
+                int end = offset + payloadLen;
+                if (pos < end)
                 {
-                    byte op = br.ReadByte();
+                    byte op = data[pos++];
                     if (op == OpUpsert)
                     {
-                        NoteMeta meta = ReadMetaRecord(br, IndexVersion);
-                        NoteMeta existing;
-                        if (_notesById.TryGetValue(meta.Id, out existing))
+                        NoteMeta meta = ReadMetaFromBuffer(data, ref pos, end, IndexVersion);
+                        if (meta != null)
                         {
-                            existing.CreatedUtcTicks = meta.CreatedUtcTicks;
-                            existing.UpdatedUtcTicks = meta.UpdatedUtcTicks;
-                            existing.Flags = meta.Flags;
-                            existing.ByteSize = meta.ByteSize;
-                            existing.Title = meta.Title;
-                            existing.Preview = meta.Preview;
-                            existing.TagsCsv = meta.TagsCsv;
+                            NoteMeta existing;
+                            if (_notesById.TryGetValue(meta.Id, out existing))
+                            {
+                                existing.CreatedUtcTicks = meta.CreatedUtcTicks;
+                                existing.UpdatedUtcTicks = meta.UpdatedUtcTicks;
+                                existing.Flags = meta.Flags;
+                                existing.ByteSize = meta.ByteSize;
+                                existing.Title = meta.Title;
+                                existing.Preview = meta.Preview;
+                                existing.TagsCsv = meta.TagsCsv;
+                            }
+                            else
+                            {
+                                _notesById[meta.Id] = meta;
+                                _allNotes.Add(meta);
+                            }
+                            if (meta.Id >= _nextId) _nextId = meta.Id + 1;
                         }
-                        else
-                        {
-                            _notesById[meta.Id] = meta;
-                            _allNotes.Add(meta);
-                        }
-                        if (meta.Id >= _nextId) _nextId = meta.Id + 1;
                     }
-                    else if (op == OpPurge)
+                    else if (op == OpPurge && pos + 8 <= end)
                     {
-                        ulong id = br.ReadUInt64();
+                        ulong id = BitConverter.ToUInt64(data, pos);
                         NoteMeta existing;
                         if (_notesById.TryGetValue(id, out existing))
                         {
@@ -934,6 +946,37 @@ namespace FlashNote
                 offset += payloadLen + 4;
                 _walRecordsSinceCompact++;
             }
+        }
+
+        private static NoteMeta ReadMetaFromBuffer(byte[] data, ref int pos, int end, int version)
+        {
+            if (pos + 34 > end) return null;
+            var m = new NoteMeta();
+            m.Id = BitConverter.ToUInt64(data, pos); pos += 8;
+            m.CreatedUtcTicks = BitConverter.ToInt64(data, pos); pos += 8;
+            m.UpdatedUtcTicks = BitConverter.ToInt64(data, pos); pos += 8;
+            m.Flags = (NoteFlags)BitConverter.ToUInt32(data, pos); pos += 4;
+            m.ByteSize = BitConverter.ToInt32(data, pos); pos += 4;
+            ushort tLen = BitConverter.ToUInt16(data, pos); pos += 2;
+            if (pos + tLen + 2 > end) return null;
+            m.Title = tLen > 0 ? Utf8NoBom.GetString(data, pos, tLen) : "Untitled Note";
+            pos += tLen;
+            ushort pLen = BitConverter.ToUInt16(data, pos); pos += 2;
+            if (pos + pLen > end) return null;
+            m.Preview = pLen > 0 ? Utf8NoBom.GetString(data, pos, pLen) : string.Empty;
+            pos += pLen;
+            if (version >= 2 && pos + 2 <= end)
+            {
+                ushort tagLen = BitConverter.ToUInt16(data, pos); pos += 2;
+                if (pos + tagLen > end) tagLen = (ushort)Math.Max(0, end - pos);
+                m.TagsCsv = tagLen > 0 ? Utf8NoBom.GetString(data, pos, tagLen) : string.Empty;
+                pos += tagLen;
+            }
+            else
+            {
+                m.TagsCsv = string.Empty;
+            }
+            return m;
         }
 
         private void AppendWalUpsert(NoteMeta meta)
